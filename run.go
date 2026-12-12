@@ -324,6 +324,7 @@ func (s *supervisor) adopt() {
 			st.EncryptLogs = status.Enc == encSealedBox
 			st.Seq = status.LastLogSeq
 			st.Offset = fileSize(st.LogFile)
+			st.SessionID = resume.LastRecorded(st.LogFile)
 		}
 		if st.Session == "" {
 			st.Session = sessionPrefix + taskID

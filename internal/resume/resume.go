@@ -102,6 +102,23 @@ func Recorded(logFile, id string) bool {
 	return bytes.Contains(data, []byte("claude --resume "+id))
 }
 
+// LastRecorded returns the session Record noted last for the task with this
+// log, or "" when none was recorded.
+func LastRecorded(logFile string) string {
+	record, err := os.ReadFile(recordFile(logFile))
+	if err != nil {
+		return ""
+	}
+	lines := strings.Fields(string(record))
+	for i := len(lines) - 1; i >= 0; i-- {
+		if Valid(lines[i]) {
+			return lines[i]
+		}
+	}
+
+	return ""
+}
+
 // recordFile is where Record keeps the sessions of the task with this log.
 func recordFile(logFile string) string {
 	return strings.TrimSuffix(logFile, ".log") + ".sessions"
