@@ -67,7 +67,7 @@ is whichever of the two is lower.
 | `--dir`                  | cwd       | Working directory agents run in                |
 | `--interval`             | `30s`     | Heartbeat interval                             |
 | `--poll-interval`        | `5s`      | Task poll interval                             |
-| `--cancel-poll-interval` | `3s`      | How often a running task checks for a web-requested cancellation |
+| `--cancel-poll-interval` | `3s`      | How often the runner checks its running tasks for a web-requested cancellation (one request for all of them) |
 | `--claude-bin`           | `claude`  | Agent binary name or path                      |
 | `--max-tasks`            | `max_tasks` from the config, else `20` | Tasks to run at the same time |
 | `--once`                 | `false`   | Send a single heartbeat and exit               |
@@ -264,7 +264,20 @@ CLI, not read the key.
 Steps 3-5 run per task in their own goroutine, so several tasks progress at once
 and neither the poll loop nor the heartbeat waits on any of them.
 
-Heartbeat, reject, finish, and log requests are signed with the runner's Ed25519
+While tasks run, one shared poll asks `POST /api/runners/{id}/task-states`
+every `--cancel-poll-interval` for the status and cancel flag of all of them at
+once (past 100 tasks it asks for all of the runner's tasks in flight instead of
+listing them), and shuts down the session of any task cancelled from the web UI. Against
+a server without that endpoint (404/405) it falls back to one
+`GET /api/tasks/{id}/status` per running task.
+
+When the server throttles (429) or fails (5xx), the heartbeat, the task poll
+and the cancel poll each back off exponentially with jitter, honouring
+`Retry-After`, and go back to their normal pace on the first success. Each
+backoff window is logged once, with the status line only (not the HTML error
+page shared hosting sends).
+
+Heartbeat, task-states, reject, finish, and log requests are signed with the runner's Ed25519
 key and carry a timestamp; the server enforces a 60s freshness window.
 
 ## Interactive launch gates (verified end-to-end)

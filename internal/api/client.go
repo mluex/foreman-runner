@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -77,7 +78,7 @@ func (c *Client) Enroll(req EnrollRequest) (*EnrollResponse, error) {
 	data, _ := io.ReadAll(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("server rejected enrollment (%s): %s", resp.Status, serverError(data))
+		return nil, newStatusError("server rejected enrollment", resp, data)
 	}
 
 	var out EnrollResponse
@@ -143,7 +144,7 @@ func (c *Client) Heartbeat(token string, privKey ed25519.PrivateKey, req Heartbe
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("heartbeat rejected (%s): %s", resp.Status, serverError(data))
+		return nil, newStatusError("heartbeat rejected", resp, data)
 	}
 
 	var out HeartbeatResponse
@@ -201,7 +202,7 @@ func (c *Client) NextTask(runnerID, token string) (*NextTaskResponse, error) {
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("next-task failed (%s): %s", resp.Status, serverError(data))
+		return nil, newStatusError("next-task failed", resp, data)
 	}
 
 	var out NextTaskResponse
@@ -246,7 +247,7 @@ func (c *Client) TaskStatus(taskID, token string) (*TaskStatusResponse, error) {
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("task-status failed (%s): %s", resp.Status, serverError(data))
+		return nil, newStatusError("task-status failed", resp, data)
 	}
 
 	var out TaskStatusResponse
@@ -273,7 +274,7 @@ func (c *Client) LatestVersion(token string) (string, error) {
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("latest-version failed (%s): %s", resp.Status, serverError(data))
+		return "", newStatusError("latest-version failed", resp, data)
 	}
 
 	var out struct {
@@ -304,7 +305,7 @@ func (c *Client) DownloadAsset(asset string) (io.ReadCloser, error) {
 		data, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 
-		return nil, fmt.Errorf("download %s failed (%s): %s", asset, resp.Status, serverError(data))
+		return nil, newStatusError("download "+asset+" failed", resp, data)
 	}
 	return resp.Body, nil
 }
@@ -337,8 +338,8 @@ func (c *Client) ReportSession(taskID, token string, privKey ed25519.PrivateKey,
 // unsupportedOn404 marks a signed call an older server answered with 404 as
 // ErrUnsupported.
 func unsupportedOn404(err error) error {
-	var rejected *rejectedError
-	if errors.As(err, &rejected) && rejected.status == http.StatusNotFound {
+	var se *StatusError
+	if errors.As(err, &se) && se.Code == http.StatusNotFound {
 		return fmt.Errorf("%w: %w", ErrUnsupported, err)
 	}
 
@@ -428,6 +429,73 @@ func (c *Client) SendLog(taskID, token string, privKey ed25519.PrivateKey, seq i
 	})
 }
 
+// TaskState is one task's entry in a batched task-states answer.
+type TaskState struct {
+	TaskID          string `json:"task_id"`
+	Status          string `json:"status"`
+	CancelRequested bool   `json:"cancel_requested"`
+}
+
+// MaxTaskStateIDs is the most task ids the server takes in one TaskStates
+// request; an empty list asks for all of the runner's tasks in flight instead.
+const MaxTaskStateIDs = 100
+
+// ErrBatchUnsupported is returned by TaskStates when the server predates the
+// batched endpoint; the caller falls back to one TaskStatus call per task.
+var ErrBatchUnsupported = errors.New("server has no batched task-states endpoint")
+
+// TaskStates fetches the status and cancel flag of several of the runner's
+// tasks in one signed request, keyed by task id. Tasks the server does not know
+// for this runner are absent from the map.
+func (c *Client) TaskStates(runnerID, token string, privKey ed25519.PrivateKey, taskIDs []string) (map[string]TaskState, error) {
+	if taskIDs == nil {
+		taskIDs = []string{}
+	}
+	body, err := json.Marshal(map[string]any{
+		"task_ids":  taskIDs,
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+		"nonce":     newNonce(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode request: %w", err)
+	}
+
+	httpReq, err := http.NewRequest(http.MethodPost, c.ServerURL+"/api/runners/"+runnerID+"/task-states", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("X-Signature", base64.StdEncoding.EncodeToString(ed25519.Sign(privKey, body)))
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("task-states request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return nil, ErrBatchUnsupported
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, newStatusError("task-states failed", resp, data)
+	}
+
+	var out struct {
+		Tasks []TaskState `json:"tasks"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("decode response: %w", err)
+	}
+
+	states := make(map[string]TaskState, len(out.Tasks))
+	for _, st := range out.Tasks {
+		states[strings.ToLower(st.TaskID)] = st
+	}
+	return states, nil
+}
+
 func (c *Client) postSigned(url, token string, privKey ed25519.PrivateKey, payload any) error {
 	return c.postSignedFor(url, token, privKey, payload, nil)
 }
@@ -456,7 +524,7 @@ func (c *Client) postSignedFor(url, token string, privKey ed25519.PrivateKey, pa
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &rejectedError{status: resp.StatusCode, text: fmt.Sprintf("request rejected (%s): %s", resp.Status, serverError(data))}
+		return newStatusError("request rejected", resp, data)
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -464,16 +532,6 @@ func (c *Client) postSignedFor(url, token string, privKey ed25519.PrivateKey, pa
 		}
 	}
 	return nil
-}
-
-// rejectedError is a signed call the server answered with a non-2xx status.
-type rejectedError struct {
-	status int
-	text   string
-}
-
-func (e *rejectedError) Error() string {
-	return e.text
 }
 
 func newNonce() string {
@@ -491,5 +549,92 @@ func serverError(data []byte) string {
 	if err := json.Unmarshal(data, &e); err == nil && e.Error != "" {
 		return e.Error
 	}
-	return strings.TrimSpace(string(data))
+	text := strings.TrimSpace(string(data))
+	// shared hosting answers throttling and gateway errors with an HTML page;
+	// it says nothing the status line does not and floods the journal
+	if looksLikeHTML(text) {
+		return "(html error page omitted)"
+	}
+	if len(text) > maxErrorBody {
+		text = text[:maxErrorBody] + "..."
+	}
+	return text
+}
+
+// maxErrorBody bounds how much of a non-JSON error body ends up in a log line.
+const maxErrorBody = 200
+
+func looksLikeHTML(text string) bool {
+	lower := strings.ToLower(text[:min(len(text), 512)])
+
+	return strings.HasPrefix(lower, "<!doctype html") || strings.HasPrefix(lower, "<html") || strings.Contains(lower, "<body")
+}
+
+// StatusError is a non-success HTTP answer. Callers use it to tell throttling
+// and server trouble, which warrant backing off, from requests that are wrong.
+type StatusError struct {
+	Op         string
+	Status     string
+	Code       int
+	RetryAfter time.Duration // zero when the server sent no usable Retry-After
+	Detail     string
+}
+
+func (e *StatusError) Error() string {
+	if e.Detail == "" {
+		return e.StatusLine()
+	}
+	return fmt.Sprintf("%s: %s", e.StatusLine(), e.Detail)
+}
+
+// StatusLine is the error without the server's body, e.g. for log lines that
+// repeat while the server throttles.
+func (e *StatusError) StatusLine() string {
+	return fmt.Sprintf("%s (%s)", e.Op, e.Status)
+}
+
+// Throttled reports whether the server asked the runner to slow down (429) or
+// failed on its side (5xx); both call for backing off rather than retrying at
+// the normal pace.
+func (e *StatusError) Throttled() bool {
+	return e.Code == http.StatusTooManyRequests || e.Code >= 500
+}
+
+// Throttled reports whether err is a throttling or server-side failure and the
+// delay the server asked for, if any.
+func Throttled(err error) (bool, time.Duration) {
+	var se *StatusError
+	if errors.As(err, &se) && se.Throttled() {
+		return true, se.RetryAfter
+	}
+	return false, 0
+}
+
+func newStatusError(op string, resp *http.Response, data []byte) *StatusError {
+	return &StatusError{
+		Op:         op,
+		Status:     resp.Status,
+		Code:       resp.StatusCode,
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		Detail:     serverError(data),
+	}
+}
+
+// parseRetryAfter reads a Retry-After header in either of its forms, delay
+// seconds or an HTTP date. Anything unusable yields zero.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(value); err == nil {
+		if secs < 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil && at.After(now) {
+		return at.Sub(now)
+	}
+	return 0
 }
