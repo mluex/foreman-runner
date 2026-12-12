@@ -26,6 +26,9 @@ type State struct {
 	EncryptLogs bool   `json:"encrypt_logs"`
 	Seq         int    `json:"seq"`
 	Offset      int64  `json:"offset"`
+	// SessionID is the agent session the run was launched in; empty for a
+	// state written before the runner assigned one.
+	SessionID string `json:"session_id,omitempty"`
 }
 
 // Path returns the state file of a task inside dir.

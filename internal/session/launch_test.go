@@ -4,9 +4,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mluex/foreman-runner/internal/resume"
 )
 
 // launchEnv is a private tmux server plus a fake agent that records the argv it
@@ -84,7 +87,16 @@ func (e *launchEnv) spec(taskID, prompt string) Spec {
 // run launches s, waits for the agent to exit, and returns the argv it got.
 func (e *launchEnv) run(t *testing.T, s Spec) []string {
 	t.Helper()
-	if _, err := Launch(s); err != nil {
+	argv, _ := e.launch(t, s)
+
+	return argv
+}
+
+// launch is run that also returns what Launch reported.
+func (e *launchEnv) launch(t *testing.T, s Spec) ([]string, *Result) {
+	t.Helper()
+	res, err := Launch(s)
+	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
 	code, err := waitExitWithin(s.Name, s.ExitCodeFile, 20*time.Second)
@@ -100,7 +112,7 @@ func (e *launchEnv) run(t *testing.T, s Spec) []string {
 		t.Fatalf("fake agent left no argv: %v", err)
 	}
 
-	return strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00")
+	return strings.Split(strings.TrimSuffix(string(data), "\x00"), "\x00"), res
 }
 
 func waitExitWithin(name, exitFile string, limit time.Duration) (int, error) {
@@ -255,13 +267,52 @@ func TestLaunchResumesWithoutStagingAPrompt(t *testing.T) {
 	s := env.spec("resume", "original prompt")
 	s.ResumeSessionID = "2a3310d3-a725-4ef3-bbf4-b9ff5616bf3d"
 
-	argv := env.run(t, s)
+	argv, res := env.launch(t, s)
 
 	if n := len(argv); n < 2 || argv[n-2] != "--resume" || argv[n-1] != s.ResumeSessionID {
 		t.Fatalf("want a plain --resume <id> launch, got %q", argv)
+	}
+	if indexOf(argv, "--session-id") >= 0 {
+		t.Fatalf("a resume keeps its session and must not assign a new one: %q", argv)
+	}
+	if res.SessionID != s.ResumeSessionID {
+		t.Fatalf("want the resumed session reported, got %q", res.SessionID)
 	}
 	if indexOf(argv, "original prompt") >= 0 {
 		t.Fatalf("a resume must not submit the prompt: %q", argv)
 	}
 	assertNoPromptFile(t, env.logDir)
+}
+
+var uuidV4 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func TestLaunchStartsAFreshSessionUnderANewSessionID(t *testing.T) {
+	env := newLaunchEnv(t, "/bin/bash")
+
+	argv, res := env.launch(t, env.spec("fresh", "do it"))
+
+	idx := indexOf(argv, "--session-id")
+	if idx < 0 || idx+1 >= len(argv) {
+		t.Fatalf("want --session-id <uuid>, got %q", argv)
+	}
+	if id := argv[idx+1]; !uuidV4.MatchString(id) || res.SessionID != id {
+		t.Fatalf("want a random v4 uuid reported as the session, got %q (reported %q)", id, res.SessionID)
+	}
+	if idx > indexOf(argv, "--") {
+		t.Fatalf("--session-id must come before the prompt: %q", argv)
+	}
+}
+
+func TestLaunchRecordsTheAssignedSessionForThisTaskOnly(t *testing.T) {
+	env := newLaunchEnv(t, "/bin/bash")
+
+	_, res := env.launch(t, env.spec("recorded", "do it"))
+	_, other := env.launch(t, env.spec("other", "do it"))
+
+	if !resume.Recorded(res.LogFile, res.SessionID) {
+		t.Fatalf("session %s is not in the task's record, so it could never be resumed", res.SessionID)
+	}
+	if resume.Recorded(res.LogFile, other.SessionID) {
+		t.Fatal("another task's session must not count as this task's")
+	}
 }

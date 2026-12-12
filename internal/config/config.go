@@ -30,8 +30,11 @@ type Config struct {
 	UserEncPubKey string `json:"user_enc_pubkey"` // base64, 32-byte X25519 public key (log encryption)
 	ServerURL     string `json:"server_url"`
 	MaxTasks      int    `json:"max_tasks,omitempty"` // tasks to run at once; 0 means DefaultMaxTasks
-	OS            string `json:"os"`
-	Arch          string `json:"arch"`
+	// AutoResumeInterrupted makes the runner ask the server, right after it
+	// starts, to resume the tasks a reboot interrupted. Off unless set.
+	AutoResumeInterrupted bool   `json:"auto_resume_interrupted,omitempty"`
+	OS                    string `json:"os"`
+	Arch                  string `json:"arch"`
 }
 
 // DefaultPath returns ~/.config/foreman/runner.json, honoring XDG_CONFIG_HOME.
