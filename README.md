@@ -99,18 +99,25 @@ backfilled.
 
 #### Resuming an ended task
 
-When Claude Code exits it prints `Resume this session with: claude --resume
-<id>`. The runner reads that hint from the end of the task log and reports the
-id with the exit code, which is what makes the web UI offer a resume for the
-task. A resumed task arrives as an ordinary claim carrying that id: the runner
+The runner picks the Claude session id itself: every fresh task starts as
+`claude --session-id <uuid>` with a random v4 UUID, recorded in
+`task-<uuid>.sessions` next to the task log. The runner reports the id to the
+server as soon as the task runs (`POST /api/tasks/<id>/session`; a server
+without that endpoint answers 404, which the runner ignores) and again with the
+exit code. If Claude Code prints `Resume this session with: claude --resume
+<id>` on exit, that id wins, since a resume may move to a new session. So a task
+stays resumable however it ended: a crash, a kill or a reboot included.
+
+A resumed task arrives as an ordinary claim carrying that id: the runner
 verifies the original signed payload, starts `claude --resume <id>` in a new
 `foreman-task-<uuid>` session (same permission mode, model and Remote Control
 name, no prompt), and appends its output to the task's log.
 
-The runner only resumes a session that the task's own local log names, so the
-server cannot point a task at some other conversation on the machine. That also
-means a task can only be resumed on the runner it ran on, from the directory it
-ran in, and only while its log in `~/.local/state/foreman` still exists.
+The runner only resumes a session it recorded for that task, or that the task's
+own log names, so the server cannot point a task at some other conversation on
+the machine. That also means a task can only be resumed on the runner it ran
+on, from the directory it ran in, and only while its files in
+`~/.local/state/foreman` still exist.
 
 ### `install`
 

@@ -4,6 +4,7 @@
 package session
 
 import (
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mluex/foreman-runner/internal/resume"
 )
 
 // Spec describes a single agent run to launch.
@@ -49,6 +52,9 @@ type Spec struct {
 	// the agent's exit code to this path when it finishes. Used by the task
 	// dispatcher to report completion; leave empty for an interactive PoC run.
 	ExitCodeFile string
+
+	// sessionID is the agent session a fresh launch assigns (--session-id).
+	sessionID string
 }
 
 // Result reports where a launched session lives.
@@ -56,6 +62,9 @@ type Result struct {
 	Name    string
 	LogFile string
 	Command []string
+	// SessionID is the agent session the run uses: the one Launch assigned to a
+	// fresh run, or the one a resume reopens.
+	SessionID string
 }
 
 // Launch spawns the tmux session, starts the agent, and begins log capture.
@@ -91,6 +100,19 @@ func Launch(s Spec) (_ *Result, err error) {
 	// wrong run.
 	if hasSession(tmuxBin, s.Name) {
 		return nil, fmt.Errorf("tmux session %q already exists", s.Name)
+	}
+
+	// a fresh run gets its session id up front, so the task is resumable
+	// however it ends; a resume keeps the session it reopens
+	sessionID := s.ResumeSessionID
+	if s.submitsPrompt() {
+		if sessionID, err = newSessionID(); err != nil {
+			return nil, fmt.Errorf("assign agent session id: %w", err)
+		}
+		s.sessionID = sessionID
+		if err := resume.Record(logFile, sessionID); err != nil {
+			return nil, fmt.Errorf("record agent session: %w", err)
+		}
 	}
 
 	// The prompt travels through a private file, not the typed command line:
@@ -149,7 +171,7 @@ func Launch(s Spec) (_ *Result, err error) {
 		return nil, fmt.Errorf("session %q exited immediately; check that the agent is authenticated", s.Name)
 	}
 
-	return &Result{Name: s.Name, LogFile: logFile, Command: agentArgs}, nil
+	return &Result{Name: s.Name, LogFile: logFile, Command: agentArgs, SessionID: sessionID}, nil
 }
 
 // agentCommand builds the argv for the coding agent. It starts an interactive
@@ -175,9 +197,25 @@ func (s Spec) agentCommand() []string {
 	if s.ResumeSessionID != "" {
 		return append(args, "--resume", s.ResumeSessionID)
 	}
+	if s.sessionID != "" {
+		args = append(args, "--session-id", s.sessionID)
+	}
 	// -- ends option parsing, so a prompt starting with "-" stays the prompt
 
 	return append(args, "--", s.Prompt)
+}
+
+// newSessionID returns a random version 4 UUID, the form claude --session-id
+// requires.
+func newSessionID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
 // submitsPrompt reports whether the agent starts with Prompt as its first turn;

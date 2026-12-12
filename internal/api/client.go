@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -317,6 +318,28 @@ func (c *Client) RejectTask(taskID, token string, privKey ed25519.PrivateKey, re
 	})
 }
 
+// ErrUnsupported marks a call the server does not know: an older server
+// answers a new endpoint with 404.
+var ErrUnsupported = errors.New("not supported by this server")
+
+// ReportSession tells the server which agent session a task runs in, as soon
+// as the task has started, so the task stays resumable however it ends. A
+// server from before this call answers 404, reported as ErrUnsupported; the
+// session then reaches it with FinishTask only.
+func (c *Client) ReportSession(taskID, token string, privKey ed25519.PrivateKey, sessionID string) error {
+	err := c.postSigned(c.ServerURL+"/api/tasks/"+taskID+"/session", token, privKey, map[string]any{
+		"resume_session_id": sessionID,
+		"timestamp":         time.Now().UTC().Format(time.RFC3339),
+		"nonce":             newNonce(),
+	})
+	var rejected *rejectedError
+	if errors.As(err, &rejected) && rejected.status == http.StatusNotFound {
+		return fmt.Errorf("%w: %w", ErrUnsupported, err)
+	}
+
+	return err
+}
+
 // FinishTask reports the agent's exit code for a running task, along with the
 // agent session it ran in when the runner found one (empty: none).
 func (c *Client) FinishTask(taskID, token string, privKey ed25519.PrivateKey, exitCode int, resumeSessionID string) error {
@@ -366,9 +389,19 @@ func (c *Client) postSigned(url, token string, privKey ed25519.PrivateKey, paylo
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("request rejected (%s): %s", resp.Status, serverError(data))
+		return &rejectedError{status: resp.StatusCode, text: fmt.Sprintf("request rejected (%s): %s", resp.Status, serverError(data))}
 	}
 	return nil
+}
+
+// rejectedError is a signed call the server answered with a non-2xx status.
+type rejectedError struct {
+	status int
+	text   string
+}
+
+func (e *rejectedError) Error() string {
+	return e.text
 }
 
 func newNonce() string {

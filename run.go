@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -460,7 +461,8 @@ func (s *supervisor) runTask(task *api.NextTaskResponse) {
 		return
 	}
 
-	fmt.Printf("running %s (session %s)\n", task.TaskID, res.Name)
+	fmt.Printf("running %s (session %s, claude session %s)\n", task.TaskID, res.Name, res.SessionID)
+	reportSession(s.client, s.cfg, s.privKey, task.TaskID, res.SessionID)
 
 	s.supervise(taskstate.State{
 		TaskID:      task.TaskID,
@@ -470,13 +472,13 @@ func (s *supervisor) runTask(task *api.NextTaskResponse) {
 		EncryptLogs: encryptLogs,
 		Seq:         from.Seq,
 		Offset:      from.Offset,
+		SessionID:   res.SessionID,
 	})
 }
 
 // supervise streams a live session's output, watches for a cancellation
 // requested from the web UI, and reports the exit code once the session ends,
-// together with the agent session named in the exit hint so the task can be
-// resumed later.
+// together with the agent session it ran in so the task can be resumed later.
 // It resumes from the sequence and offset carried in st, so an adopted session
 // continues its log where the previous process left off.
 func (s *supervisor) supervise(st taskstate.State) {
@@ -530,7 +532,12 @@ func (s *supervisor) supervise(st taskstate.State) {
 	close(stopLogs)
 	logsDone.Wait()
 
+	// the exit hint is the newest session (a resume may have moved to a new
+	// one); without one, the session the run was launched in
 	sessionID := resume.SessionID(st.LogFile)
+	if sessionID == "" {
+		sessionID = st.SessionID
+	}
 	finish(s.client, s.cfg, s.privKey, st.TaskID, code, sessionID)
 	taskstate.Remove(s.logDir, st.TaskID)
 	// the pane shell deletes the prompt file as it reads it; this catches a
@@ -574,6 +581,18 @@ func watchForCancel(client *api.Client, cfg *config.Config, taskID, sessionName 
 func reject(client *api.Client, cfg *config.Config, privKey ed25519.PrivateKey, taskID, reason string) {
 	if err := client.RejectTask(taskID, cfg.APIToken, privKey, reason); err != nil {
 		fmt.Fprintln(os.Stderr, "reject error:", err)
+	}
+}
+
+// reportSession tells the server the agent session a task started in. It is
+// best effort: the session also travels with the finish report, and a server
+// from before this call does not know it.
+func reportSession(client *api.Client, cfg *config.Config, privKey ed25519.PrivateKey, taskID, sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	if err := client.ReportSession(taskID, cfg.APIToken, privKey, sessionID); err != nil && !errors.Is(err, api.ErrUnsupported) {
+		fmt.Fprintln(os.Stderr, "warn: could not report the agent session:", err)
 	}
 }
 
