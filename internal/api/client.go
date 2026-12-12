@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -317,6 +318,33 @@ func (c *Client) RejectTask(taskID, token string, privKey ed25519.PrivateKey, re
 	})
 }
 
+// ErrUnsupported marks a call the server does not know: an older server
+// answers a new endpoint with 404.
+var ErrUnsupported = errors.New("not supported by this server")
+
+// ReportSession tells the server which agent session a task runs in, as soon
+// as the task has started, so the task stays resumable however it ends. A
+// server from before this call answers 404, reported as ErrUnsupported; the
+// session then reaches it with FinishTask only.
+func (c *Client) ReportSession(taskID, token string, privKey ed25519.PrivateKey, sessionID string) error {
+	return unsupportedOn404(c.postSigned(c.ServerURL+"/api/tasks/"+taskID+"/session", token, privKey, map[string]any{
+		"resume_session_id": sessionID,
+		"timestamp":         time.Now().UTC().Format(time.RFC3339),
+		"nonce":             newNonce(),
+	}))
+}
+
+// unsupportedOn404 marks a signed call an older server answered with 404 as
+// ErrUnsupported.
+func unsupportedOn404(err error) error {
+	var rejected *rejectedError
+	if errors.As(err, &rejected) && rejected.status == http.StatusNotFound {
+		return fmt.Errorf("%w: %w", ErrUnsupported, err)
+	}
+
+	return err
+}
+
 // FinishTask reports the agent's exit code for a running task, along with the
 // agent session it ran in when the runner found one (empty: none).
 func (c *Client) FinishTask(taskID, token string, privKey ed25519.PrivateKey, exitCode int, resumeSessionID string) error {
@@ -332,6 +360,62 @@ func (c *Client) FinishTask(taskID, token string, privKey ed25519.PrivateKey, ex
 	return c.postSigned(c.ServerURL+"/api/tasks/"+taskID+"/finish", token, privKey, body)
 }
 
+// ReportInterrupted closes out a task whose session vanished without an exit
+// code - the machine rebooted under it - and returns the status the server
+// recorded. It is a finish with exit code 1 and the interrupted flag: a server
+// that knows the flag records the task as interrupted, an older one reads only
+// the exit code and records a failure, as it always did.
+func (c *Client) ReportInterrupted(taskID, token string, privKey ed25519.PrivateKey, resumeSessionID string) (string, error) {
+	body := map[string]any{
+		"exit_code":   1,
+		"interrupted": true,
+		"timestamp":   time.Now().UTC().Format(time.RFC3339),
+		"nonce":       newNonce(),
+	}
+	if resumeSessionID != "" {
+		body["resume_session_id"] = resumeSessionID
+	}
+
+	var out struct {
+		Status string `json:"status"`
+	}
+	if err := c.postSignedFor(c.ServerURL+"/api/tasks/"+taskID+"/finish", token, privKey, body, &out); err != nil {
+		return "", err
+	}
+
+	return out.Status, nil
+}
+
+// SkippedTask is an interrupted task the server did not resume, and why.
+type SkippedTask struct {
+	TaskID string `json:"task_id"`
+	Reason string `json:"reason"`
+}
+
+// ResumeInterruptedResponse lists the interrupted tasks the server sent back
+// to the runner and the ones it left alone.
+type ResumeInterruptedResponse struct {
+	Resumed []string      `json:"resumed"`
+	Skipped []SkippedTask `json:"skipped"`
+}
+
+// ResumeInterrupted asks the server to resume every interrupted task of this
+// runner, the same action as "resume all" in the web UI. The resumed tasks
+// then arrive as ordinary claims. A server from before interrupted tasks
+// answers 404, reported as ErrUnsupported.
+func (c *Client) ResumeInterrupted(runnerID, token string, privKey ed25519.PrivateKey) (*ResumeInterruptedResponse, error) {
+	var out ResumeInterruptedResponse
+	err := c.postSignedFor(c.ServerURL+"/api/runners/"+runnerID+"/resume-interrupted", token, privKey, map[string]any{
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+		"nonce":     newNonce(),
+	}, &out)
+	if err != nil {
+		return nil, unsupportedOn404(err)
+	}
+
+	return &out, nil
+}
+
 // SendLog appends a captured log chunk for a task. Chunks are keyed by a
 // per-task monotonic seq; the server dedups on (task, seq), so resending a seq
 // is idempotent.
@@ -345,6 +429,12 @@ func (c *Client) SendLog(taskID, token string, privKey ed25519.PrivateKey, seq i
 }
 
 func (c *Client) postSigned(url, token string, privKey ed25519.PrivateKey, payload any) error {
+	return c.postSignedFor(url, token, privKey, payload, nil)
+}
+
+// postSignedFor sends a signed call and decodes the server's reply into out,
+// unless out is nil.
+func (c *Client) postSignedFor(url, token string, privKey ed25519.PrivateKey, payload any, out any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("encode request: %w", err)
@@ -366,9 +456,24 @@ func (c *Client) postSigned(url, token string, privKey ed25519.PrivateKey, paylo
 
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("request rejected (%s): %s", resp.Status, serverError(data))
+		return &rejectedError{status: resp.StatusCode, text: fmt.Sprintf("request rejected (%s): %s", resp.Status, serverError(data))}
+	}
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			return fmt.Errorf("decode response: %w", err)
+		}
 	}
 	return nil
+}
+
+// rejectedError is a signed call the server answered with a non-2xx status.
+type rejectedError struct {
+	status int
+	text   string
+}
+
+func (e *rejectedError) Error() string {
+	return e.text
 }
 
 func newNonce() string {

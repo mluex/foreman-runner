@@ -4,6 +4,8 @@
 package session
 
 import (
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mluex/foreman-runner/internal/resume"
 )
 
 // Spec describes a single agent run to launch.
@@ -49,6 +53,9 @@ type Spec struct {
 	// the agent's exit code to this path when it finishes. Used by the task
 	// dispatcher to report completion; leave empty for an interactive PoC run.
 	ExitCodeFile string
+
+	// sessionID is the agent session a fresh launch assigns (--session-id).
+	sessionID string
 }
 
 // Result reports where a launched session lives.
@@ -56,18 +63,25 @@ type Result struct {
 	Name    string
 	LogFile string
 	Command []string
+	// SessionID is the agent session the run uses: the one Launch assigned to a
+	// fresh run, or the one a resume reopens.
+	SessionID string
 }
 
 // Launch spawns the tmux session, starts the agent, and begins log capture.
 // It fails loudly if tmux or the agent binary are missing, or if the working
 // directory does not exist.
-func Launch(s Spec) (*Result, error) {
+func Launch(s Spec) (_ *Result, err error) {
 	tmuxBin, err := exec.LookPath("tmux")
 	if err != nil {
 		return nil, fmt.Errorf("tmux not found on PATH: %w", err)
 	}
 	if _, err := exec.LookPath(s.ClaudeBin); err != nil {
 		return nil, fmt.Errorf("agent binary %q not found on PATH: %w", s.ClaudeBin, err)
+	}
+
+	if s.submitsPrompt() && len(s.Prompt) > MaxPromptBytes {
+		return nil, fmt.Errorf("prompt is %d bytes; the agent takes at most %d bytes as one argument", len(s.Prompt), MaxPromptBytes)
 	}
 
 	info, err := os.Stat(s.Dir)
@@ -87,6 +101,35 @@ func Launch(s Spec) (*Result, error) {
 	// wrong run.
 	if hasSession(tmuxBin, s.Name) {
 		return nil, fmt.Errorf("tmux session %q already exists", s.Name)
+	}
+
+	// a fresh run gets its session id up front, so the task is resumable
+	// however it ends; a resume keeps the session it reopens
+	sessionID := s.ResumeSessionID
+	if s.submitsPrompt() {
+		if sessionID, err = newSessionID(); err != nil {
+			return nil, fmt.Errorf("assign agent session id: %w", err)
+		}
+		s.sessionID = sessionID
+		if err := resume.Record(logFile, sessionID); err != nil {
+			return nil, fmt.Errorf("record agent session: %w", err)
+		}
+	}
+
+	// The prompt travels through a private file, not the typed command line:
+	// tmux refuses send-keys input over ~16 KB. The pane shell deletes the file
+	// as it reads it; every error path below deletes it here instead. Staged
+	// only after the clash check, so a live session's unread file is kept.
+	if s.submitsPrompt() {
+		promptFile := PromptFile(s.LogDir, s.TaskID)
+		if err := writePrivate(promptFile, s.Prompt); err != nil {
+			return nil, fmt.Errorf("write prompt file: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				_ = os.Remove(promptFile)
+			}
+		}()
 	}
 
 	// Start an idle shell first so log capture can be armed before the agent
@@ -113,7 +156,7 @@ func Launch(s Spec) (*Result, error) {
 	// so the process tree ends at the agent, and the shell's line editor holds
 	// the keystrokes even if it is not fully ready yet.
 	agentArgs := s.agentCommand()
-	if out, err := exec.Command(tmuxBin, "send-keys", "-t", s.Name, "-l", s.commandLine(agentArgs)).CombinedOutput(); err != nil {
+	if out, err := exec.Command(tmuxBin, "send-keys", "-t", s.Name, "-l", s.commandLine()).CombinedOutput(); err != nil {
 		_ = exec.Command(tmuxBin, "kill-session", "-t", s.Name).Run()
 		return nil, fmt.Errorf("tmux send-keys failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -129,14 +172,15 @@ func Launch(s Spec) (*Result, error) {
 		return nil, fmt.Errorf("session %q exited immediately; check that the agent is authenticated", s.Name)
 	}
 
-	return &Result{Name: s.Name, LogFile: logFile, Command: agentArgs}, nil
+	return &Result{Name: s.Name, LogFile: logFile, Command: agentArgs, SessionID: sessionID}, nil
 }
 
 // agentCommand builds the argv for the coding agent. It starts an interactive
 // session (no -p) so the run stays alive, enabling Remote Control via the
 // native --remote-control flag, and passes the task prompt as the prompt
-// argument so Claude acts on it as the first turn. A resume reopens the given
-// session instead and submits nothing.
+// argument so Claude acts on it as the first turn. The prompt is always the
+// last argument, behind "--". A resume reopens the given session instead and
+// submits nothing.
 func (s Spec) agentCommand() []string {
 	args := []string{s.ClaudeBin}
 	if s.PermissionMode != "" {
@@ -148,37 +192,115 @@ func (s Spec) agentCommand() []string {
 	if s.RemoteControl {
 		// --remote-control takes an optional [name]; always pass an explicit
 		// name so it cannot consume the prompt argument that follows it.
-		name := s.SessionName
-		if name == "" {
-			name = s.Name
-		}
-		args = append(args, "--remote-control", name)
+		args = append(args, "--remote-control", s.remoteControlName())
 	}
 	args = append(args, s.ExtraArgs...)
 	if s.ResumeSessionID != "" {
 		return append(args, "--resume", s.ResumeSessionID)
 	}
-	args = append(args, s.Prompt)
-	return args
+	if s.sessionID != "" {
+		args = append(args, "--session-id", s.sessionID)
+	}
+	// -- ends option parsing, so a prompt starting with "-" stays the prompt
+
+	return append(args, "--", s.Prompt)
 }
 
-// commandLine renders argv as a single shell line, quoting every field so the
-// prompt survives the pane shell verbatim. In task mode it runs non-exec and
-// appends the exit-code capture; otherwise it execs the agent so the process
-// tree ends at the agent.
-func (s Spec) commandLine(argv []string) string {
-	quoted := make([]string, len(argv))
-	for i, a := range argv {
-		quoted[i] = shellQuote(a)
+// newSessionID returns a random version 4 UUID, the form claude --session-id
+// requires.
+func newSessionID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
 	}
-	joined := strings.Join(quoted, " ")
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// submitsPrompt reports whether the agent starts with Prompt as its first turn;
+// a resume submits nothing.
+func (s Spec) submitsPrompt() bool {
+	return s.ResumeSessionID == ""
+}
+
+// MaxPromptBytes is the largest prompt the agent can take: the prompt is one
+// argv string, and Linux caps a single argument at 128 KiB including its NUL.
+const MaxPromptBytes = 128*1024 - 1
+
+// maxSessionNameRunes caps the Remote Control name, which is typed into the
+// pane as part of the command line: a long title must not break the launch.
+const maxSessionNameRunes = 200
+
+// remoteControlName is SessionName capped to maxSessionNameRunes, or Name when
+// SessionName is empty.
+func (s Spec) remoteControlName() string {
+	name := s.SessionName
+	if name == "" {
+		return s.Name
+	}
+	if runes := []rune(name); len(runes) > maxSessionNameRunes {
+		return string(runes[:maxSessionNameRunes])
+	}
+
+	return name
+}
+
+// commandLine renders the agent command as the single shell line typed into
+// the pane, quoting every field. A submitted prompt is not typed: the line
+// reads it from PromptFile into a variable, deletes the file, and passes the
+// variable as the trailing prompt argument (see agentCommand). The "." appended
+// inside the substitution keeps the prompt's own trailing newlines, which
+// command substitution would strip; a file that cannot be read ends the pane
+// shell instead of starting the agent with an empty prompt. The construct is
+// plain POSIX, so it works in bash, zsh and sh login shells.
+// In task mode the line runs non-exec and appends the exit-code capture;
+// otherwise it execs the agent so the process tree ends at the agent.
+func (s Spec) commandLine() string {
+	argv := s.agentCommand()
+	words := make([]string, len(argv))
+	for i, a := range argv {
+		words[i] = shellQuote(a)
+	}
+
+	prelude := ""
+	if s.submitsPrompt() {
+		file := shellQuote(PromptFile(s.LogDir, s.TaskID))
+		prelude = fmt.Sprintf(`_fr_p="$(command cat %s && echo .)"; command rm -f %s; [ -n "$_fr_p" ] || exit 1; _fr_p="${_fr_p%%.}"; `, file, file)
+		words[len(words)-1] = `"$_fr_p"`
+	}
+	command := strings.Join(words, " ")
 
 	if s.ExitCodeFile != "" {
 		// capture the agent's exit code, record it, then exit the pane shell
 		// with the same code so the tmux session actually ends
-		return fmt.Sprintf("%s; _fr_ec=$?; echo $_fr_ec > %s; exit $_fr_ec", joined, shellQuote(s.ExitCodeFile))
+		return fmt.Sprintf("%s%s; _fr_ec=$?; echo $_fr_ec > %s; exit $_fr_ec", prelude, command, shellQuote(s.ExitCodeFile))
 	}
-	return "exec " + joined
+
+	return prelude + "exec " + command
+}
+
+// PromptFile is where Launch stages a task's prompt for the pane shell to read.
+func PromptFile(logDir, taskID string) string {
+	return filepath.Join(logDir, "task-"+taskID+".prompt")
+}
+
+// writePrivate writes content to a fresh file only the runner's user can read.
+// A leftover file is replaced rather than reused, so its mode cannot leak in.
+func writePrivate(path, content string) error {
+	_ = os.Remove(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+
+		return err
+	}
+
+	return f.Close()
 }
 
 // WaitExit blocks until the named tmux session ends, then reads the exit code
@@ -251,7 +373,8 @@ func Alive(name string) bool {
 
 // Names returns the live tmux sessions whose name starts with prefix. A tmux
 // server that is not running yields no names and no error - there is simply
-// nothing to adopt.
+// nothing to adopt. Any other failure is an error: the caller must not take
+// it for "no sessions alive".
 func Names(prefix string) ([]string, error) {
 	tmuxBin, err := exec.LookPath("tmux")
 	if err != nil {
@@ -260,7 +383,12 @@ func Names(prefix string) ([]string, error) {
 
 	out, err := exec.Command(tmuxBin, "list-sessions", "-F", "#{session_name}").Output()
 	if err != nil {
-		return nil, nil
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && noServer(string(exitErr.Stderr)) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("list tmux sessions: %w", err)
 	}
 
 	var names []string
@@ -272,6 +400,12 @@ func Names(prefix string) ([]string, error) {
 	}
 
 	return names, nil
+}
+
+// noServer reports whether tmux failed only because no server is running:
+// none was started yet, or the machine rebooted and took its socket along.
+func noServer(stderr string) bool {
+	return strings.Contains(stderr, "no server running") || strings.Contains(stderr, "No such file or directory")
 }
 
 func hasSession(tmuxBin, name string) bool {
