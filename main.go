@@ -9,6 +9,7 @@
 //	enroll   register this machine with a foreman server
 //	run      heartbeat daemon: report agents and host metrics to the server
 //	spawn    launch a coding agent in a tmux session (proof of concept)
+//	templates  pull/push the user's task templates as Markdown files
 package main
 
 import (
@@ -37,6 +38,8 @@ func main() {
 		err = cmdInstall(os.Args[2:])
 	case "update":
 		err = cmdUpdate(os.Args[2:])
+	case "templates":
+		err = cmdTemplates(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Println(version)
 		return
@@ -67,6 +70,7 @@ commands:
   install  install the runner as a background service (systemd/launchd)
   update   update the runner to the latest release and restart the service
   spawn    launch a coding agent in a tmux session (proof of concept)
+  templates  pull/push your task templates as Markdown files (REST API)
   version  print the runner version
 
 run "foreman-runner <command> -h" for command flags

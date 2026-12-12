@@ -155,6 +155,58 @@ A standalone launcher for the tmux/agent mechanism, useful for testing a machine
 before enrolling it. It takes a directory and a prompt and starts an interactive
 Claude Code session with log capture. Run `foreman-runner spawn -h` for flags.
 
+### `templates`
+
+Pulls your task templates into a directory of Markdown files and pushes edits
+back, through the server's REST API (`/api/v1`) with a personal API token. It
+does not need an enrolled runner. Under end-to-end encryption, titles and
+prompts are opened and sealed here with your own X25519 key, so the server
+never sees template plaintext and an agent can edit plain files.
+
+```sh
+foreman-runner templates pull ./templates          # one file per template
+# edit, add or remove files ...
+foreman-runner templates push ./templates          # dry run: prints the plan
+foreman-runner templates push ./templates --apply  # makes the changes
+```
+
+One file per template: the fields as YAML front matter, the prompt as the body.
+
+```markdown
+---
+id: "0193d6c2-..."
+name: "Review PR"
+title: "Review: the PR"
+agent: "claude-code"
+model: "opus"
+mode: "plan"
+default_runner_id: "0193..."
+---
+Review the open PR and be strict.
+```
+
+- `pull` names new files after the template name (`review-pr.md`) and keeps
+  the file name of a template it already has a file for (matched by `id`).
+- `push` matches files to templates by `id`: a file without an id is created
+  (and gets its new id written back), a changed one is updated. A template
+  with no file is only deleted with `--delete`. **Push is a dry run unless
+  you pass `--apply`**, so nothing changes by surprise; an agent should show
+  the plan before applying it.
+- Only `name` is required in the front matter. Unknown keys are an error.
+
+| Flag           | Default | Notes |
+| -------------- | ------- | ----- |
+| `--server`     | `$FOREMAN_SERVER`, else `server_url` from the runner config | foreman base URL |
+| `--token-file` | `$FOREMAN_TOKEN`, `$FOREMAN_TOKEN_FILE`, else `~/.config/foreman/api-token` | personal API token (account -> api tokens) |
+| `--key-file`   | `$FOREMAN_KEY`, `$FOREMAN_KEY_FILE`, else `~/.config/foreman/user-key.json` | your X25519 key (account -> export encryption key); only needed for sealed templates |
+| `--apply`      | `false` | push only: make the changes instead of printing them |
+| `--delete`     | `false` | push only: delete templates that have no file |
+| `--insecure`   | `false` | skip TLS verification (self-signed dev only) |
+
+The token and the key are never printed. Keep both files at mode `0600`, and
+do not hand the key to an agent's prompt or transcript: let the agent run the
+CLI, not read the key.
+
 ## How a task runs
 
 1. `run` polls `GET /api/runners/{id}/next-task` (bearer auth) and claims
