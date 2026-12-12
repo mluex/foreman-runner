@@ -268,73 +268,60 @@ func (s *supervisor) claim() {
 	}
 }
 
-// adoptCandidate is a task the runner may have to pick up again: what we know
-// about it from disk, and whether that bookkeeping existed at all.
-type adoptCandidate struct {
-	state taskstate.State
-	known bool
-}
-
-// adopt picks up task sessions that outlived the runner process - a restart, a
-// self-update, a crash. Without it their output stops flowing and the server
-// keeps them on "running" forever. Sessions that ended while the runner was
-// down are closed out from their recorded state instead.
+// adopt picks up the tasks a previous runner process left behind. After a
+// restart, a self-update or a crash their sessions are still alive: they are
+// adopted, so their output keeps flowing and the exit code gets reported.
+// Sessions that ended while the runner was down are closed out from their
+// recorded exit code. Sessions that vanished without one - the machine
+// rebooted - are reported as interrupted, so they can be resumed. With
+// auto_resume_interrupted set, the runner then asks the server to resume them.
 func (s *supervisor) adopt() {
-	candidates := make(map[string]adoptCandidate)
-
-	for _, stored := range taskstate.List(s.logDir) {
-		candidates[stored.TaskID] = adoptCandidate{state: stored, known: true}
-	}
-
+	states := taskstate.List(s.logDir)
 	names, err := session.Names(sessionPrefix)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "warn: could not list tmux sessions:", err)
 	}
-	for _, name := range names {
-		taskID := strings.TrimPrefix(name, sessionPrefix)
-		entry := candidates[taskID]
-		entry.state.TaskID = taskID
-		entry.state.Session = name
-		candidates[taskID] = entry
+	exited := make(map[string]bool)
+	for _, st := range states {
+		if st.ExitFile != "" && fileExists(st.ExitFile) {
+			exited[st.TaskID] = true
+		}
+	}
+	found := classifyRecovery(states, names, exited)
+
+	interrupted := 0
+	for _, st := range found.Interrupted {
+		if s.serverStatus(st.TaskID) == nil || !s.track(st.TaskID) {
+			continue
+		}
+		s.closeInterrupted(st)
+		s.untrack(st.TaskID)
+		interrupted++
 	}
 
 	adopted := 0
-	for taskID, entry := range candidates {
-		status, err := s.client.TaskStatus(taskID, s.cfg.APIToken)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warn: could not check task %s: %v\n", taskID, err)
-
+	for _, st := range append(found.Adopt, found.Ended...) {
+		status := s.serverStatus(st.TaskID)
+		if status == nil {
 			continue
 		}
-		if !status.Active() {
-			// the server has already closed this one out; drop our bookkeeping
-			// and leave whatever session is still up to its operator
-			taskstate.Remove(s.logDir, taskID)
-
-			continue
-		}
-
-		st := entry.state
-		if !entry.known {
+		if st.LogFile == "" {
 			// no bookkeeping for this session (a runner from before state files,
 			// or a cleared state dir): resume numbering above what the server
 			// stored and skip the backlog we cannot map to a sequence
-			st.LogFile = filepath.Join(s.logDir, "task-"+taskID+".log")
-			st.ExitFile = filepath.Join(s.logDir, "task-"+taskID+".exit")
+			st.LogFile = filepath.Join(s.logDir, "task-"+st.TaskID+".log")
+			st.ExitFile = filepath.Join(s.logDir, "task-"+st.TaskID+".exit")
 			st.EncryptLogs = status.Enc == encSealedBox
 			st.Seq = status.LastLogSeq
 			st.Offset = fileSize(st.LogFile)
 			st.SessionID = resume.LastRecorded(st.LogFile)
 		}
-		if st.Session == "" {
-			st.Session = sessionPrefix + taskID
-		}
 
-		if !s.track(taskID) {
+		if !s.track(st.TaskID) {
 			continue
 		}
 		adopted++
-		fmt.Printf("adopted task %s (session %s, resuming at seq %d)\n", taskID, st.Session, st.Seq)
+		fmt.Printf("adopted task %s (session %s, resuming at seq %d)\n", st.TaskID, st.Session, st.Seq)
 
 		go func(adoptedState taskstate.State) {
 			defer s.untrack(adoptedState.TaskID)
@@ -344,6 +331,75 @@ func (s *supervisor) adopt() {
 
 	if adopted > 0 {
 		fmt.Printf("adopted %d task(s) from a previous run\n", adopted)
+	}
+	if interrupted > 0 {
+		fmt.Printf("reported %d task(s) interrupted by a reboot\n", interrupted)
+	}
+
+	if s.cfg.AutoResumeInterrupted {
+		s.resumeInterrupted()
+	}
+}
+
+// serverStatus returns the server's view of a task the runner found on start,
+// or nil when there is nothing left to do for it: the server has closed it out
+// already (its bookkeeping is dropped, and whatever session is still up is
+// left to its operator), or its status cannot be read.
+func (s *supervisor) serverStatus(taskID string) *api.TaskStatusResponse {
+	status, err := s.client.TaskStatus(taskID, s.cfg.APIToken)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warn: could not check task %s: %v\n", taskID, err)
+
+		return nil
+	}
+	if !status.Active() {
+		taskstate.Remove(s.logDir, taskID)
+
+		return nil
+	}
+
+	return status
+}
+
+// closeInterrupted ships what the session logged before it vanished and
+// reports the task as interrupted, together with the agent session it ran in,
+// so it can be resumed.
+func (s *supervisor) closeInterrupted(st taskstate.State) {
+	done := make(chan struct{})
+	close(done)
+	s.streamLogs(st, done)
+
+	sessionID := lastSession(st)
+	status, err := s.client.ReportInterrupted(st.TaskID, s.cfg.APIToken, s.privKey, sessionID)
+	if err != nil {
+		// keep the state: the next start reports it again
+		fmt.Fprintln(os.Stderr, "interrupted report error:", err)
+
+		return
+	}
+	s.forget(st.TaskID)
+	fmt.Printf("task %s was interrupted (session %s gone, recorded as %s, claude session %s)\n", st.TaskID, st.Session, status, sessionID)
+}
+
+// resumeInterrupted asks the server to send this runner's interrupted tasks
+// back to it; they then arrive as ordinary claims on the next poll.
+func (s *supervisor) resumeInterrupted() {
+	res, err := s.client.ResumeInterrupted(s.cfg.RunnerID, s.cfg.APIToken, s.privKey)
+	if errors.Is(err, api.ErrUnsupported) {
+		fmt.Fprintln(os.Stderr, "warn: auto_resume_interrupted is set, but the server cannot resume interrupted tasks yet")
+
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warn: could not resume interrupted tasks:", err)
+
+		return
+	}
+	for _, taskID := range res.Resumed {
+		fmt.Printf("resuming interrupted task %s\n", taskID)
+	}
+	for _, skipped := range res.Skipped {
+		fmt.Printf("not resuming interrupted task %s: %s\n", skipped.TaskID, skipped.Reason)
 	}
 }
 
@@ -492,27 +548,7 @@ func (s *supervisor) supervise(st taskstate.State) {
 	logsDone.Add(1)
 	go func() {
 		defer logsDone.Done()
-
-		onProgress := func(p logstream.Progress) {
-			advanced := st
-			advanced.Seq = p.Seq
-			advanced.Offset = p.Offset
-			if err := taskstate.Save(s.logDir, advanced); err != nil {
-				fmt.Fprintln(os.Stderr, "warn: could not record log progress:", err)
-			}
-		}
-
-		logstream.StreamFrom(st.LogFile, 2*time.Second, logstream.Progress{Seq: st.Seq, Offset: st.Offset}, onProgress, func(seq int, chunk string) error {
-			if st.EncryptLogs {
-				sealed, sealErr := enc.SealBase64(chunk, s.cfg.UserEncPubKey)
-				if sealErr != nil {
-					return sealErr
-				}
-				chunk = sealed
-			}
-
-			return s.client.SendLog(st.TaskID, s.cfg.APIToken, s.privKey, seq, chunk)
-		}, stopLogs)
+		s.streamLogs(st, stopLogs)
 	}()
 
 	stopCancelWatch := make(chan struct{})
@@ -520,8 +556,9 @@ func (s *supervisor) supervise(st taskstate.State) {
 
 	code, err := session.WaitExit(st.Session, st.ExitFile, time.Second)
 	if err != nil {
-		// a session that ended without leaving an exit code (a reboot, a hard
-		// kill) cannot be reported honestly as a success
+		// a session that ended under the running runner without leaving an
+		// exit code (a hard kill) cannot be reported honestly as a success; a
+		// reboot never gets here, the next start reports it as interrupted
 		fmt.Fprintln(os.Stderr, "wait error:", err)
 		code = 1
 	}
@@ -533,18 +570,55 @@ func (s *supervisor) supervise(st taskstate.State) {
 	close(stopLogs)
 	logsDone.Wait()
 
-	// the exit hint is the newest session (a resume may have moved to a new
-	// one); without one, the session the run was launched in
-	sessionID := resume.SessionID(st.LogFile)
-	if sessionID == "" {
-		sessionID = st.SessionID
-	}
+	sessionID := lastSession(st)
 	finish(s.client, s.cfg, s.privKey, st.TaskID, code, sessionID)
-	taskstate.Remove(s.logDir, st.TaskID)
+	s.forget(st.TaskID)
+	fmt.Printf("finished %s exit=%d session=%s\n", st.TaskID, code, sessionID)
+}
+
+// streamLogs ships a session's log from where st left off until stop is
+// closed, then flushes what is left once and returns. Every accepted chunk is
+// recorded in the task's state, so a restart continues the stream.
+func (s *supervisor) streamLogs(st taskstate.State, stop <-chan struct{}) {
+	onProgress := func(p logstream.Progress) {
+		advanced := st
+		advanced.Seq = p.Seq
+		advanced.Offset = p.Offset
+		if err := taskstate.Save(s.logDir, advanced); err != nil {
+			fmt.Fprintln(os.Stderr, "warn: could not record log progress:", err)
+		}
+	}
+
+	logstream.StreamFrom(st.LogFile, 2*time.Second, logstream.Progress{Seq: st.Seq, Offset: st.Offset}, onProgress, func(seq int, chunk string) error {
+		if st.EncryptLogs {
+			sealed, sealErr := enc.SealBase64(chunk, s.cfg.UserEncPubKey)
+			if sealErr != nil {
+				return sealErr
+			}
+			chunk = sealed
+		}
+
+		return s.client.SendLog(st.TaskID, s.cfg.APIToken, s.privKey, seq, chunk)
+	}, stop)
+}
+
+// forget drops the bookkeeping of a task that has been reported ended.
+func (s *supervisor) forget(taskID string) {
+	taskstate.Remove(s.logDir, taskID)
 	// the pane shell deletes the prompt file as it reads it; this catches a
 	// shell that never got that far
-	_ = os.Remove(session.PromptFile(s.logDir, st.TaskID))
-	fmt.Printf("finished %s exit=%d session=%s\n", st.TaskID, code, sessionID)
+	_ = os.Remove(session.PromptFile(s.logDir, taskID))
+}
+
+// lastSession is the agent session a task last ran in: the exit hint, which
+// names the newest session (a resume may have moved to a new one), or else the
+// session the run was launched in.
+func lastSession(st taskstate.State) string {
+	if sessionID := resume.SessionID(st.LogFile); sessionID != "" {
+		return sessionID
+	}
+
+	return st.SessionID
 }
 
 // watchForCancel polls the server for a cancellation requested from the web UI
@@ -616,6 +690,13 @@ func launchFailureReason(err error) string {
 	}
 
 	return string(reason)
+}
+
+// fileExists reports whether path exists.
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+
+	return err == nil
 }
 
 // fileSize returns the size of a file, or 0 when it cannot be stat'ed.
