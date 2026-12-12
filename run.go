@@ -148,25 +148,57 @@ func cmdRun(args []string) error {
 		slots = cfg.TaskSlots()
 	}
 
+	cancels := &cancelWatcher{
+		interval: *cancelPollInterval,
+		fetchBatch: func(taskIDs []string) (map[string]api.TaskState, error) {
+			return client.TaskStates(cfg.RunnerID, cfg.APIToken, privKey, taskIDs)
+		},
+		fetchOne: func(taskID string) (*api.TaskStatusResponse, error) {
+			return client.TaskStatus(taskID, cfg.APIToken)
+		},
+		cancel: func(_, sessionName string) {
+			if err := session.Cancel(sessionName, 10*time.Second); err != nil {
+				fmt.Fprintln(os.Stderr, "cancel error:", err)
+			}
+		},
+		throttle: newThrottle("cancel-poll", *cancelPollInterval, time.Minute, os.Stderr),
+		out:      os.Stdout,
+		errOut:   os.Stderr,
+	}
+
 	sup := &supervisor{
-		client:             client,
-		cfg:                cfg,
-		privKey:            privKey,
-		userPubKey:         userPubKey,
-		dir:                dir,
-		claudeBin:          *claudeBin,
-		cancelPollInterval: *cancelPollInterval,
-		logDir:             defaultLogDir(),
-		maxTasks:           slots,
-		active:             make(map[string]struct{}),
+		client:       client,
+		cfg:          cfg,
+		privKey:      privKey,
+		userPubKey:   userPubKey,
+		dir:          dir,
+		claudeBin:    *claudeBin,
+		cancels:      cancels,
+		pollThrottle: newThrottle("next-task", *pollInterval, 2*time.Minute, os.Stderr),
+		logDir:       defaultLogDir(),
+		maxTasks:     slots,
+		active:       make(map[string]struct{}),
+	}
+
+	heartbeatThrottle := newThrottle("heartbeat", *interval, 2*time.Minute, os.Stderr)
+	beat := func() {
+		if !heartbeatThrottle.ready() {
+			return
+		}
+		err := heartbeat()
+		if !heartbeatThrottle.observe(err) && err != nil {
+			fmt.Fprintln(os.Stderr, "heartbeat error:", err)
+		}
 	}
 
 	fmt.Printf("runner %s heartbeating to %s (heartbeat %s, poll %s, up to %d tasks at once)\n", cfg.RunnerID, cfg.ServerURL, *interval, *pollInterval, slots)
-	if err := heartbeat(); err != nil {
-		fmt.Fprintln(os.Stderr, "heartbeat error:", err)
-	}
+	beat()
 
 	sup.adopt()
+
+	stopCancels := make(chan struct{})
+	defer close(stopCancels)
+	go cancels.run(stopCancels)
 
 	heartbeatTicker := time.NewTicker(*interval)
 	defer heartbeatTicker.Stop()
@@ -179,9 +211,7 @@ func cmdRun(args []string) error {
 	for {
 		select {
 		case <-heartbeatTicker.C:
-			if err := heartbeat(); err != nil {
-				fmt.Fprintln(os.Stderr, "heartbeat error:", err)
-			}
+			beat()
 		case <-pollTicker.C:
 			sup.claim()
 		case <-stop:
@@ -197,15 +227,16 @@ func cmdRun(args []string) error {
 // are free, adopts sessions that outlived a previous process, and reports every
 // task's logs and exit code back to the server.
 type supervisor struct {
-	client             *api.Client
-	cfg                *config.Config
-	privKey            ed25519.PrivateKey
-	userPubKey         []byte
-	dir                string
-	claudeBin          string
-	cancelPollInterval time.Duration
-	logDir             string
-	maxTasks           int
+	client       *api.Client
+	cfg          *config.Config
+	privKey      ed25519.PrivateKey
+	userPubKey   []byte
+	dir          string
+	claudeBin    string
+	cancels      *cancelWatcher
+	pollThrottle *throttle
+	logDir       string
+	maxTasks     int
 
 	mu     sync.Mutex
 	active map[string]struct{}
@@ -242,10 +273,14 @@ func (s *supervisor) untrack(taskID string) {
 
 // claim takes tasks off the queue until it is empty or every slot is busy. It
 // keeps claiming within one tick so a batch of queued tasks starts together
-// instead of trickling in one poll interval at a time.
+// instead of trickling in one poll interval at a time. While the server
+// throttles the poll it skips ticks until the backoff window has passed.
 func (s *supervisor) claim() {
-	for s.inFlight() < s.maxTasks {
+	for s.inFlight() < s.maxTasks && s.pollThrottle.ready() {
 		task, err := s.client.NextTask(s.cfg.RunnerID, s.cfg.APIToken)
+		if s.pollThrottle.observe(err) {
+			return
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "poll error:", err)
 
@@ -464,8 +499,8 @@ func (s *supervisor) runTask(task *api.NextTaskResponse) {
 	})
 }
 
-// supervise streams a live session's output, watches for a cancellation
-// requested from the web UI, and reports the exit code once the session ends,
+// supervise streams a live session's output, registers the task with the
+// shared cancellation poll, and reports the exit code once the session ends,
 // together with the agent session named in the exit hint so the task can be
 // resumed later.
 // It resumes from the sequence and offset carried in st, so an adopted session
@@ -503,8 +538,7 @@ func (s *supervisor) supervise(st taskstate.State) {
 		}, stopLogs)
 	}()
 
-	stopCancelWatch := make(chan struct{})
-	go watchForCancel(s.client, s.cfg, st.TaskID, st.Session, s.cancelPollInterval, stopCancelWatch)
+	s.cancels.watch(st.TaskID, st.Session)
 
 	code, err := session.WaitExit(st.Session, st.ExitFile, time.Second)
 	if err != nil {
@@ -514,7 +548,7 @@ func (s *supervisor) supervise(st taskstate.State) {
 		code = 1
 	}
 
-	close(stopCancelWatch)
+	s.cancels.unwatch(st.TaskID)
 
 	// stop tailing and let the final flush finish before reporting completion,
 	// so a finished task has all of its logs persisted server-side
@@ -525,38 +559,6 @@ func (s *supervisor) supervise(st taskstate.State) {
 	finish(s.client, s.cfg, s.privKey, st.TaskID, code, sessionID)
 	taskstate.Remove(s.logDir, st.TaskID)
 	fmt.Printf("finished %s exit=%d session=%s\n", st.TaskID, code, sessionID)
-}
-
-// watchForCancel polls the server for a cancellation requested from the web UI
-// while a task runs. On the first request it gracefully shuts the session down;
-// WaitExit then observes the session ending and the task is reported finished,
-// which the server records as a cancellation. It returns when the session ends
-// (stop is closed) or once it has triggered a shutdown.
-func watchForCancel(client *api.Client, cfg *config.Config, taskID, sessionName string, interval time.Duration, stop <-chan struct{}) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ticker.C:
-			status, err := client.TaskStatus(taskID, cfg.APIToken)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "cancel-poll error:", err)
-
-				continue
-			}
-			if status.CancelRequested {
-				fmt.Printf("cancellation requested for %s; shutting the session down\n", taskID)
-				if err := session.Cancel(sessionName, 10*time.Second); err != nil {
-					fmt.Fprintln(os.Stderr, "cancel error:", err)
-				}
-
-				return
-			}
-		}
-	}
 }
 
 func reject(client *api.Client, cfg *config.Config, privKey ed25519.PrivateKey, taskID, reason string) {
