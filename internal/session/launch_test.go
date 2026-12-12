@@ -45,6 +45,12 @@ func newLaunchEnv(t *testing.T, shell string) *launchEnv {
 	if err := os.WriteFile(filepath.Join(root, ".zshrc"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Debian/Ubuntu's global zshrc runs compinit, which asks "insecure
+	// directories ... [y/n]?" on hosts with group-writable fpath entries (GitHub
+	// runners) and swallows the typed command as the answer
+	if err := os.WriteFile(filepath.Join(root, ".zshenv"), []byte("skip_global_compinit=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// registered after RemoveAll so it runs first
 	t.Cleanup(func() { _ = exec.Command("tmux", "kill-server").Run() })
 
