@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 )
 
@@ -105,5 +106,102 @@ func TestFinishTaskSendsTheSessionOnlyWhenKnown(t *testing.T) {
 	}
 	if _, sent := withoutID["resume_session_id"]; sent {
 		t.Fatalf("finish without a session must not send one: %v", withoutID)
+	}
+}
+
+// finishServer answers /finish the way a foreman server records it: a new
+// server knows the interrupted flag, an old one reads only the exit code.
+func finishServer(t *testing.T, knowsInterrupted bool) (*Client, ed25519.PrivateKey, *[]signedCall) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []signedCall
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		calls = append(calls, signedCall{path: r.URL.Path, body: body})
+
+		status := "failed"
+		if body["exit_code"] == float64(0) {
+			status = "finished"
+		}
+		if knowsInterrupted && body["interrupted"] == true {
+			status = "interrupted"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": status})
+	}))
+	t.Cleanup(srv.Close)
+
+	return New(srv.URL, false), priv, &calls
+}
+
+func TestReportInterruptedIsRecordedAsInterrupted(t *testing.T) {
+	client, priv, calls := finishServer(t, true)
+
+	status, err := client.ReportInterrupted(taskID, "tok", priv, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if status != "interrupted" {
+		t.Fatalf("want the task recorded as interrupted, got %q", status)
+	}
+	call := (*calls)[0]
+	if call.path != "/api/tasks/"+taskID+"/finish" || call.body["resume_session_id"] != sessionID {
+		t.Fatalf("unexpected report %s %v", call.path, call.body)
+	}
+}
+
+func TestReportInterruptedToAnOldServerIsRecordedAsFailed(t *testing.T) {
+	client, priv, _ := finishServer(t, false)
+
+	status, err := client.ReportInterrupted(taskID, "tok", priv, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if status != "failed" {
+		t.Fatalf("an old server must record a failure, as before; got %q", status)
+	}
+}
+
+func TestResumeInterruptedReturnsWhatTheServerResumedAndSkipped(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		_, _ = w.Write([]byte(`{"resumed":["` + taskID + `"],"skipped":[{"task_id":"t2","reason":"no session id recorded"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	got, err := New(srv.URL, false).ResumeInterrupted("r1", "tok", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if path != "/api/runners/r1/resume-interrupted" {
+		t.Fatalf("unexpected path %s", path)
+	}
+	want := &ResumeInterruptedResponse{
+		Resumed: []string{taskID},
+		Skipped: []SkippedTask{{TaskID: "t2", Reason: "no session id recorded"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestResumeInterruptedOnAServerWithoutTheEndpointIsUnsupported(t *testing.T) {
+	client, priv, _ := fakeServer(t, http.StatusNotFound)
+
+	_, err := client.ResumeInterrupted("r1", "tok", priv)
+
+	if !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("want ErrUnsupported from an old server, got %v", err)
 	}
 }

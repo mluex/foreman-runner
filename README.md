@@ -91,6 +91,31 @@ streaming where it left off, keeps watching for a cancellation, and reports the
 exit code when the session ends. Sessions that ended while the runner was down
 are closed out from their recorded exit code on the next start.
 
+#### Recovering from a reboot
+
+A reboot takes the tmux sessions down with it, before the agents can write an
+exit code. On the next start the runner tells that apart from a real failure:
+a task it has state for whose session is gone and that left no exit code is
+reported as **interrupted** (a `finish` with exit code 1 and
+`"interrupted": true`, plus the Claude session id). The web UI lists
+interrupted tasks per runner with "resume all" and a resume button on each
+task. A server from before interrupted tasks ignores the flag and records a
+failure, as it always did. If tmux cannot be asked which sessions are alive
+(anything but "no server running"), nothing is reported interrupted on that
+start; the tasks keep their state for the next one.
+
+To have a trusted machine resume its interrupted tasks by itself after a
+reboot, set in `~/.config/foreman/runner.json`:
+
+```json
+{ "auto_resume_interrupted": true }
+```
+
+When a start finds tasks interrupted, the runner reports them and then asks
+the server to resume its interrupted tasks (`POST /api/runners/<id>/resume-interrupted`, the same action
+as "resume all"); they come back as ordinary resumed claims. It is off by
+default, so a reboot never starts sessions without the operator's say.
+
 Bookkeeping lives in `task-<uuid>.state` next to each task log (default
 `~/.local/state/foreman`) and is removed when the task is reported finished. A
 task whose state file is gone resumes its log numbering above the last sequence

@@ -5,6 +5,7 @@ package session
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -372,7 +373,8 @@ func Alive(name string) bool {
 
 // Names returns the live tmux sessions whose name starts with prefix. A tmux
 // server that is not running yields no names and no error - there is simply
-// nothing to adopt.
+// nothing to adopt. Any other failure is an error: the caller must not take
+// it for "no sessions alive".
 func Names(prefix string) ([]string, error) {
 	tmuxBin, err := exec.LookPath("tmux")
 	if err != nil {
@@ -381,7 +383,12 @@ func Names(prefix string) ([]string, error) {
 
 	out, err := exec.Command(tmuxBin, "list-sessions", "-F", "#{session_name}").Output()
 	if err != nil {
-		return nil, nil
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && noServer(string(exitErr.Stderr)) {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("list tmux sessions: %w", err)
 	}
 
 	var names []string
@@ -393,6 +400,12 @@ func Names(prefix string) ([]string, error) {
 	}
 
 	return names, nil
+}
+
+// noServer reports whether tmux failed only because no server is running:
+// none was started yet, or the machine rebooted and took its socket along.
+func noServer(stderr string) bool {
+	return strings.Contains(stderr, "no server running") || strings.Contains(stderr, "No such file or directory")
 }
 
 func hasSession(tmuxBin, name string) bool {
