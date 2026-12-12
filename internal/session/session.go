@@ -70,6 +70,10 @@ func Launch(s Spec) (_ *Result, err error) {
 		return nil, fmt.Errorf("agent binary %q not found on PATH: %w", s.ClaudeBin, err)
 	}
 
+	if s.submitsPrompt() && len(s.Prompt) > MaxPromptBytes {
+		return nil, fmt.Errorf("prompt is %d bytes; the agent takes at most %d bytes as one argument", len(s.Prompt), MaxPromptBytes)
+	}
+
 	info, err := os.Stat(s.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("working directory %q: %w", s.Dir, err)
@@ -83,12 +87,18 @@ func Launch(s Spec) (_ *Result, err error) {
 	}
 	logFile := filepath.Join(s.LogDir, "task-"+s.TaskID+".log")
 
+	// Refuse to reuse a live session name; it would silently attach to the
+	// wrong run.
+	if hasSession(tmuxBin, s.Name) {
+		return nil, fmt.Errorf("tmux session %q already exists", s.Name)
+	}
+
 	// The prompt travels through a private file, not the typed command line:
 	// tmux refuses send-keys input over ~16 KB. The pane shell deletes the file
-	// as it reads it; every error path below deletes it here instead.
-	promptFile := ""
-	if s.ResumeSessionID == "" {
-		promptFile = PromptFile(s.LogDir, s.TaskID)
+	// as it reads it; every error path below deletes it here instead. Staged
+	// only after the clash check, so a live session's unread file is kept.
+	if s.submitsPrompt() {
+		promptFile := PromptFile(s.LogDir, s.TaskID)
 		if err := writePrivate(promptFile, s.Prompt); err != nil {
 			return nil, fmt.Errorf("write prompt file: %w", err)
 		}
@@ -97,12 +107,6 @@ func Launch(s Spec) (_ *Result, err error) {
 				_ = os.Remove(promptFile)
 			}
 		}()
-	}
-
-	// Refuse to reuse a live session name; it would silently attach to the
-	// wrong run.
-	if hasSession(tmuxBin, s.Name) {
-		return nil, fmt.Errorf("tmux session %q already exists", s.Name)
 	}
 
 	// Start an idle shell first so log capture can be armed before the agent
@@ -129,7 +133,7 @@ func Launch(s Spec) (_ *Result, err error) {
 	// so the process tree ends at the agent, and the shell's line editor holds
 	// the keystrokes even if it is not fully ready yet.
 	agentArgs := s.agentCommand()
-	if out, err := exec.Command(tmuxBin, "send-keys", "-t", s.Name, "-l", s.commandLine(promptFile)).CombinedOutput(); err != nil {
+	if out, err := exec.Command(tmuxBin, "send-keys", "-t", s.Name, "-l", s.commandLine()).CombinedOutput(); err != nil {
 		_ = exec.Command(tmuxBin, "kill-session", "-t", s.Name).Run()
 		return nil, fmt.Errorf("tmux send-keys failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -172,8 +176,19 @@ func (s Spec) agentCommand() []string {
 		return append(args, "--resume", s.ResumeSessionID)
 	}
 	// -- ends option parsing, so a prompt starting with "-" stays the prompt
+
 	return append(args, "--", s.Prompt)
 }
+
+// submitsPrompt reports whether the agent starts with Prompt as its first turn;
+// a resume submits nothing.
+func (s Spec) submitsPrompt() bool {
+	return s.ResumeSessionID == ""
+}
+
+// MaxPromptBytes is the largest prompt the agent can take: the prompt is one
+// argv string, and Linux caps a single argument at 128 KiB including its NUL.
+const MaxPromptBytes = 128*1024 - 1
 
 // maxSessionNameRunes caps the Remote Control name, which is typed into the
 // pane as part of the command line: a long title must not break the launch.
@@ -194,14 +209,16 @@ func (s Spec) remoteControlName() string {
 }
 
 // commandLine renders the agent command as the single shell line typed into
-// the pane, quoting every field. A new session's prompt is not typed: the line
-// reads it from promptFile into a variable, deleting the file as it goes, and
-// passes that as the trailing prompt argument. The trailing "." keeps the
-// prompt's own trailing newlines, which command substitution would strip. The
-// construct is plain POSIX, so it works in bash, zsh and sh login shells.
+// the pane, quoting every field. A submitted prompt is not typed: the line
+// reads it from PromptFile into a variable, deletes the file, and passes the
+// variable as the trailing prompt argument (see agentCommand). The "." appended
+// inside the substitution keeps the prompt's own trailing newlines, which
+// command substitution would strip; a file that cannot be read ends the pane
+// shell instead of starting the agent with an empty prompt. The construct is
+// plain POSIX, so it works in bash, zsh and sh login shells.
 // In task mode the line runs non-exec and appends the exit-code capture;
 // otherwise it execs the agent so the process tree ends at the agent.
-func (s Spec) commandLine(promptFile string) string {
+func (s Spec) commandLine() string {
 	argv := s.agentCommand()
 	words := make([]string, len(argv))
 	for i, a := range argv {
@@ -209,9 +226,9 @@ func (s Spec) commandLine(promptFile string) string {
 	}
 
 	prelude := ""
-	if promptFile != "" {
-		file := shellQuote(promptFile)
-		prelude = fmt.Sprintf(`_fr_p="$(command cat %s; command rm -f %s; echo .)"; _fr_p="${_fr_p%%.}"; `, file, file)
+	if s.submitsPrompt() {
+		file := shellQuote(PromptFile(s.LogDir, s.TaskID))
+		prelude = fmt.Sprintf(`_fr_p="$(command cat %s && echo .)"; command rm -f %s; [ -n "$_fr_p" ] || exit 1; _fr_p="${_fr_p%%.}"; `, file, file)
 		words[len(words)-1] = `"$_fr_p"`
 	}
 	command := strings.Join(words, " ")
@@ -221,6 +238,7 @@ func (s Spec) commandLine(promptFile string) string {
 		// with the same code so the tmux session actually ends
 		return fmt.Sprintf("%s%s; _fr_ec=$?; echo $_fr_ec > %s; exit $_fr_ec", prelude, command, shellQuote(s.ExitCodeFile))
 	}
+
 	return prelude + "exec " + command
 }
 

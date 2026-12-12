@@ -167,7 +167,9 @@ Claude Code session with log capture. Run `foreman-runner spawn -h` for flags.
    `pipe-pane` log capture, then launches the agent. The prompt is not typed
    into the pane (tmux refuses input over ~16 KB): it is staged in a 0600
    `task-<uuid>.prompt` file next to the task log, which the pane shell reads
-   and deletes in the same command. If the launch fails, the runner posts
+   and deletes in the same command. A prompt is passed to the agent as one
+   argument, so Linux caps it at 128 KiB; a longer one is rejected with that
+   reason. If the launch fails, the runner posts
    `reject` with the reason, which the task page shows.
 4. A background tailer batches new log bytes every ~2s and posts them to
    `/api/tasks/{id}/logs` with a per-task monotonic `seq` (the server dedups on

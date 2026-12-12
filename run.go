@@ -447,7 +447,14 @@ func (s *supervisor) runTask(task *api.NextTaskResponse) {
 	if err != nil {
 		// a rejection carries the reason to the task page; a bare exit code
 		// would leave the operator digging through the runner journal
+		// a task the operator cancelled meanwhile is reported finished, which
+		// the server records as the cancellation it was
 		fmt.Fprintln(os.Stderr, "launch failed:", err)
+		if status, statusErr := s.client.TaskStatus(task.TaskID, s.cfg.APIToken); statusErr == nil && status.CancelRequested {
+			finish(s.client, s.cfg, s.privKey, task.TaskID, 1, "")
+
+			return
+		}
 		reject(s.client, s.cfg, s.privKey, task.TaskID, launchFailureReason(err))
 
 		return

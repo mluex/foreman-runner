@@ -134,6 +134,18 @@ func lastArg(argv []string) string {
 	return argv[len(argv)-1]
 }
 
+func TestLaunchRefusesAPromptTooLongForOneArgument(t *testing.T) {
+	env := newLaunchEnv(t, "/bin/bash")
+	s := env.spec("huge", strings.Repeat("x", MaxPromptBytes+1))
+
+	_, err := Launch(s)
+
+	if err == nil || !strings.Contains(err.Error(), "prompt is") {
+		t.Fatalf("want a prompt size error, got %v", err)
+	}
+	assertNoPromptFile(t, env.logDir)
+}
+
 func TestLaunchDeliversA100KBPrompt(t *testing.T) {
 	env := newLaunchEnv(t, "/bin/bash")
 	prompt := strings.Repeat("0123456789abcdef", 100*1024/16)
@@ -194,7 +206,7 @@ func TestLaunchKeepsTheRemoteControlNameShortAndOnTheCommandLine(t *testing.T) {
 
 			idx := indexOf(argv, "--remote-control")
 			if idx < 0 || argv[idx+1] != tc.want {
-				t.Fatalf("want --remote-control %q (%d runes), got %v", tc.want[:min(len(tc.want), 40)], len([]rune(tc.want)), argv[:min(len(argv), idx+2)])
+				t.Fatalf("want --remote-control with %d runes, got %v", len([]rune(tc.want)), argv[:min(len(argv), idx+2)])
 			}
 		})
 	}
