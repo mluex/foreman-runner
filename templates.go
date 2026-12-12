@@ -245,12 +245,29 @@ func templatesPull(args []string, getenv func(string) string, out io.Writer) err
 	return nil
 }
 
+// pushVerb is what a push does with one template.
+type pushVerb string
+
+const (
+	verbCreate pushVerb = "create"
+	verbUpdate pushVerb = "update"
+	verbDelete pushVerb = "delete"
+	verbKeep   pushVerb = "keep"
+	verbSkip   pushVerb = "skip"
+)
+
+// changes reports whether the verb writes to the server.
+func (v pushVerb) changes() bool {
+	return v == verbCreate || v == verbUpdate || v == verbDelete
+}
+
 // pushAction is one step of a push plan.
 type pushAction struct {
-	verb string // create, update, delete, keep, skip
+	verb pushVerb
 	file string
 	id   string
 	tpl  templatefile.Template
+	note string // why an update happens when the fields alone do not say
 }
 
 func templatesPush(args []string, getenv func(string) string, out io.Writer) error {
@@ -281,7 +298,7 @@ func templatesPush(args []string, getenv func(string) string, out io.Writer) err
 	changes := 0
 	for _, a := range plan {
 		fmt.Fprintln(out, a.describe())
-		if a.verb != "keep" && a.verb != "skip" {
+		if a.verb.changes() {
 			changes++
 		}
 	}
@@ -340,7 +357,7 @@ func (s *templateSession) planPush(local []localTemplate, sealed, deleteMissing 
 	seen := map[string]string{}
 	for _, f := range local {
 		if f.tpl.ID == "" {
-			plan = append(plan, pushAction{verb: "create", file: f.name, tpl: f.tpl})
+			plan = append(plan, pushAction{verb: verbCreate, file: f.name, tpl: f.tpl})
 			continue
 		}
 		if other, dup := seen[f.tpl.ID]; dup {
@@ -356,20 +373,25 @@ func (s *templateSession) planPush(local []localTemplate, sealed, deleteMissing 
 		if err != nil {
 			return nil, err
 		}
-		verb := "keep"
-		if current != f.tpl || (r.Enc != nil) != sealed {
-			verb = "update"
+		action := pushAction{verb: verbKeep, file: f.name, id: f.tpl.ID, tpl: f.tpl}
+		switch {
+		case current != f.tpl:
+			action.verb = verbUpdate
+		case r.Enc != nil && !sealed:
+			action.verb, action.note = verbUpdate, "stored sealed, the server now takes plaintext: it will be stored unsealed"
+		case r.Enc == nil && sealed:
+			action.verb, action.note = verbUpdate, "stored as plaintext, will be sealed"
 		}
-		plan = append(plan, pushAction{verb: verb, file: f.name, id: f.tpl.ID, tpl: f.tpl})
+		plan = append(plan, action)
 	}
 
 	for _, r := range remote {
 		if _, ok := seen[r.ID]; ok {
 			continue
 		}
-		verb := "skip"
+		verb := verbSkip
 		if deleteMissing {
-			verb = "delete"
+			verb = verbDelete
 		}
 		plan = append(plan, pushAction{verb: verb, id: r.ID, tpl: templatefile.Template{ID: r.ID, Name: r.Name}})
 	}
@@ -378,18 +400,21 @@ func (s *templateSession) planPush(local []localTemplate, sealed, deleteMissing 
 
 func (a pushAction) describe() string {
 	switch a.verb {
-	case "delete":
+	case verbDelete:
 		return fmt.Sprintf("delete  %q (%s)", a.tpl.Name, a.id)
-	case "skip":
+	case verbSkip:
 		return fmt.Sprintf("skip    %q (%s): no file; pass --delete to delete it", a.tpl.Name, a.id)
-	default:
-		return fmt.Sprintf("%-7s %s (%s)", a.verb, a.file, a.tpl.Name)
 	}
+	line := fmt.Sprintf("%-7s %s (%s)", a.verb, a.file, a.tpl.Name)
+	if a.note != "" {
+		line += ": " + a.note
+	}
+	return line
 }
 
 func (s *templateSession) applyAction(a pushAction, key *userKey, dir string) error {
 	switch a.verb {
-	case "create":
+	case verbCreate:
 		body, err := seal(a.tpl, key)
 		if err != nil {
 			return err
@@ -401,7 +426,7 @@ func (s *templateSession) applyAction(a pushAction, key *userKey, dir string) er
 		// record the id so the next push updates instead of creating again
 		a.tpl.ID = created.ID
 		return writeTemplateFile(filepath.Join(dir, a.file), a.tpl)
-	case "update":
+	case verbUpdate:
 		body, err := seal(a.tpl, key)
 		if err != nil {
 			return err
@@ -409,7 +434,7 @@ func (s *templateSession) applyAction(a pushAction, key *userKey, dir string) er
 		if _, err := s.client.UpdateTemplate(body); err != nil {
 			return fmt.Errorf("update %s: %w", a.file, err)
 		}
-	case "delete":
+	case verbDelete:
 		if err := s.client.DeleteTemplate(a.id); err != nil {
 			return fmt.Errorf("delete %q: %w", a.tpl.Name, err)
 		}
