@@ -277,9 +277,9 @@ func (s *supervisor) claim() {
 // auto_resume_interrupted set, the runner then asks the server to resume them.
 func (s *supervisor) adopt() {
 	states := taskstate.List(s.logDir)
-	names, err := session.Names(sessionPrefix)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "warn: could not list tmux sessions:", err)
+	names, listErr := session.Names(sessionPrefix)
+	if listErr != nil {
+		fmt.Fprintln(os.Stderr, "warn: could not list tmux sessions:", listErr)
 	}
 	exited := make(map[string]bool)
 	for _, st := range states {
@@ -289,9 +289,16 @@ func (s *supervisor) adopt() {
 	}
 	found := classifyRecovery(states, names, exited)
 
+	if listErr != nil && len(found.Interrupted) > 0 {
+		// without the list of live sessions a session that is still running
+		// would look interrupted; keep their state for the next start
+		fmt.Fprintf(os.Stderr, "warn: not reporting %d task(s) as interrupted while tmux cannot be asked which sessions are alive\n", len(found.Interrupted))
+		found.Interrupted = nil
+	}
+
 	interrupted := 0
 	for _, st := range found.Interrupted {
-		if s.serverStatus(st.TaskID) == nil || !s.track(st.TaskID) {
+		if s.activeServerStatus(st.TaskID) == nil || !s.track(st.TaskID) {
 			continue
 		}
 		s.closeInterrupted(st)
@@ -301,7 +308,7 @@ func (s *supervisor) adopt() {
 
 	adopted := 0
 	for _, st := range append(found.Adopt, found.Ended...) {
-		status := s.serverStatus(st.TaskID)
+		status := s.activeServerStatus(st.TaskID)
 		if status == nil {
 			continue
 		}
@@ -336,16 +343,18 @@ func (s *supervisor) adopt() {
 		fmt.Printf("reported %d task(s) interrupted by a reboot\n", interrupted)
 	}
 
-	if s.cfg.AutoResumeInterrupted {
+	// only after a start that found interrupted tasks: tasks interrupted
+	// earlier and left alone since are the operator's call
+	if s.cfg.AutoResumeInterrupted && interrupted > 0 {
 		s.resumeInterrupted()
 	}
 }
 
-// serverStatus returns the server's view of a task the runner found on start,
+// activeServerStatus returns the server's view of a task the runner found on start,
 // or nil when there is nothing left to do for it: the server has closed it out
 // already (its bookkeeping is dropped, and whatever session is still up is
 // left to its operator), or its status cannot be read.
-func (s *supervisor) serverStatus(taskID string) *api.TaskStatusResponse {
+func (s *supervisor) activeServerStatus(taskID string) *api.TaskStatusResponse {
 	status, err := s.client.TaskStatus(taskID, s.cfg.APIToken)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warn: could not check task %s: %v\n", taskID, err)
@@ -365,6 +374,8 @@ func (s *supervisor) serverStatus(taskID string) *api.TaskStatusResponse {
 // reports the task as interrupted, together with the agent session it ran in,
 // so it can be resumed.
 func (s *supervisor) closeInterrupted(st taskstate.State) {
+	// the session is gone, so nothing more gets logged: a stop that is
+	// already closed makes streamLogs flush what is left once and return
 	done := make(chan struct{})
 	close(done)
 	s.streamLogs(st, done)

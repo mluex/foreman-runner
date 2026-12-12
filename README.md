@@ -100,7 +100,9 @@ reported as **interrupted** (a `finish` with exit code 1 and
 `"interrupted": true`, plus the Claude session id). The web UI lists
 interrupted tasks per runner with "resume all" and a resume button on each
 task. A server from before interrupted tasks ignores the flag and records a
-failure, as it always did.
+failure, as it always did. If tmux cannot be asked which sessions are alive
+(anything but "no server running"), nothing is reported interrupted on that
+start; the tasks keep their state for the next one.
 
 To have a trusted machine resume its interrupted tasks by itself after a
 reboot, set in `~/.config/foreman/runner.json`:
@@ -109,8 +111,8 @@ reboot, set in `~/.config/foreman/runner.json`:
 { "auto_resume_interrupted": true }
 ```
 
-The runner then asks the server, right after it starts, to resume its
-interrupted tasks (`POST /api/runners/<id>/resume-interrupted`, the same action
+When a start finds tasks interrupted, the runner reports them and then asks
+the server to resume its interrupted tasks (`POST /api/runners/<id>/resume-interrupted`, the same action
 as "resume all"); they come back as ordinary resumed claims. It is off by
 default, so a reboot never starts sessions without the operator's say.
 
