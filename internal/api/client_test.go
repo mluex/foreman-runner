@@ -96,28 +96,44 @@ func TestTaskStatesSendsASignedListAndMapsTheAnswer(t *testing.T) {
 
 func TestTaskStatesOnAnOldServerIsUnsupported(t *testing.T) {
 	_, priv, _ := ed25519.GenerateKey(nil)
-	srv := httptest.NewServer(http.NotFoundHandler())
-	defer srv.Close()
+	for _, code := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+		}))
 
-	_, err := New(srv.URL, false).TaskStates("r1", "tok", priv, []string{"aa"})
-	if !errors.Is(err, ErrBatchUnsupported) {
-		t.Fatalf("err %v, want ErrBatchUnsupported", err)
+		_, err := New(srv.URL, false).TaskStates("r1", "tok", priv, []string{"aa"})
+		srv.Close()
+		if !errors.Is(err, ErrBatchUnsupported) {
+			t.Errorf("%d: err %v, want ErrBatchUnsupported", code, err)
+		}
 	}
 }
 
-func TestParseRetryAfter(t *testing.T) {
-	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
-	cases := map[string]time.Duration{
-		"":                              0,
-		"120":                           2 * time.Minute,
-		"-5":                            0,
-		"soon":                          0,
-		"Sat, 12 Dec 2026 10:01:30 GMT": 90 * time.Second,
-		"Sat, 12 Dec 2026 09:59:00 GMT": 0,
+func TestRetryAfterIsReadInBothForms(t *testing.T) {
+	cases := []struct {
+		header   string
+		min, max time.Duration
+	}{
+		{"", 0, 0},
+		{"120", 2 * time.Minute, 2 * time.Minute},
+		{"-5", 0, 0},
+		{"soon", 0, 0},
+		{time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat), 0, 0},
+		{time.Now().Add(90 * time.Second).UTC().Format(http.TimeFormat), 85 * time.Second, 90 * time.Second},
 	}
-	for in, want := range cases {
-		if got := parseRetryAfter(in, now); got != want {
-			t.Errorf("parseRetryAfter(%q) = %s, want %s", in, got, want)
+	for _, c := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if c.header != "" {
+				w.Header().Set("Retry-After", c.header)
+			}
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+
+		_, err := New(srv.URL, false).NextTask("r1", "tok")
+		srv.Close()
+		throttled, retryAfter := Throttled(err)
+		if !throttled || retryAfter < c.min || retryAfter > c.max {
+			t.Errorf("Retry-After %q: throttled=%v delay %s, want %s..%s", c.header, throttled, retryAfter, c.min, c.max)
 		}
 	}
 }

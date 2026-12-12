@@ -168,3 +168,42 @@ func TestThrottleLogsRecoveryAndIgnoresOrdinaryErrors(t *testing.T) {
 		t.Fatalf("recovery not logged:\n%s", out.String())
 	}
 }
+
+func TestCancelWatcherResumesAfterTheBackoffWindow(t *testing.T) {
+	srv := &fakeServer{batch: true, cancel: map[string]bool{"a": true}, failWith: &api.StatusError{Op: "task-states failed", Status: "429 Too Many Requests", Code: http.StatusTooManyRequests}}
+	var out bytes.Buffer
+	w := srv.watcher(&out)
+	w.throttle = newThrottle("cancel-poll", time.Millisecond, time.Millisecond, &out)
+	w.watch("a", "sa")
+
+	w.poll()
+	srv.mu.Lock()
+	srv.failWith = nil
+	srv.mu.Unlock()
+	time.Sleep(5 * time.Millisecond)
+	w.poll()
+
+	if got := srv.cancelledTasks(t, 1); len(got) != 1 || got[0] != "a" {
+		t.Fatalf("cancelled %v after recovery, want [a]", got)
+	}
+	if !strings.Contains(out.String(), "cancel-poll: server answers again after 1 throttled request(s)") {
+		t.Fatalf("recovery not logged:\n%s", out.String())
+	}
+}
+
+func TestCancelWatcherKeepsItsPaceOnOrdinaryErrors(t *testing.T) {
+	srv := &fakeServer{batch: true, failWith: &api.StatusError{Op: "task-states failed", Status: "403 Forbidden", Code: http.StatusForbidden}}
+	var out bytes.Buffer
+	w := srv.watcher(&out)
+	w.watch("a", "sa")
+
+	w.poll()
+	w.poll()
+
+	if srv.batchCalls != 2 {
+		t.Fatalf("sent %d requests, want 2: a 403 is no reason to back off", srv.batchCalls)
+	}
+	if strings.Contains(out.String(), "backing off") {
+		t.Fatalf("a 403 opened a backoff window:\n%s", out.String())
+	}
+}
