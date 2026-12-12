@@ -445,8 +445,10 @@ func (s *supervisor) runTask(task *api.NextTaskResponse) {
 		ExitCodeFile:    exitFile,
 	})
 	if err != nil {
+		// a rejection carries the reason to the task page; a bare exit code
+		// would leave the operator digging through the runner journal
 		fmt.Fprintln(os.Stderr, "launch failed:", err)
-		finish(s.client, s.cfg, s.privKey, task.TaskID, 1, "")
+		reject(s.client, s.cfg, s.privKey, task.TaskID, launchFailureReason(err))
 
 		return
 	}
@@ -524,6 +526,9 @@ func (s *supervisor) supervise(st taskstate.State) {
 	sessionID := resume.SessionID(st.LogFile)
 	finish(s.client, s.cfg, s.privKey, st.TaskID, code, sessionID)
 	taskstate.Remove(s.logDir, st.TaskID)
+	// the pane shell deletes the prompt file as it reads it; this catches a
+	// shell that never got that far
+	_ = os.Remove(session.PromptFile(s.logDir, st.TaskID))
 	fmt.Printf("finished %s exit=%d session=%s\n", st.TaskID, code, sessionID)
 }
 
@@ -569,6 +574,21 @@ func finish(client *api.Client, cfg *config.Config, privKey ed25519.PrivateKey, 
 	if err := client.FinishTask(taskID, cfg.APIToken, privKey, code, sessionID); err != nil {
 		fmt.Fprintln(os.Stderr, "finish error:", err)
 	}
+}
+
+// maxRejectReasonRunes keeps a launch failure within the server's 512-character
+// rejection reason.
+const maxRejectReasonRunes = 500
+
+// launchFailureReason turns a launch error into the rejection reason shown on
+// the task page.
+func launchFailureReason(err error) string {
+	reason := []rune("launch failed: " + err.Error())
+	if len(reason) > maxRejectReasonRunes {
+		reason = append(reason[:maxRejectReasonRunes-1], '…')
+	}
+
+	return string(reason)
 }
 
 // fileSize returns the size of a file, or 0 when it cannot be stat'ed.

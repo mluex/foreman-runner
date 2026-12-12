@@ -164,7 +164,11 @@ Claude Code session with log capture. Run `foreman-runner spawn -h` for flags.
    the exact stored payload bytes. On failure it posts `reject` and keeps
    polling.
 3. It starts a detached `tmux` session `foreman-task-<uuid>`, arms
-   `pipe-pane` log capture, then launches the agent.
+   `pipe-pane` log capture, then launches the agent. The prompt is not typed
+   into the pane (tmux refuses input over ~16 KB): it is staged in a 0600
+   `task-<uuid>.prompt` file next to the task log, which the pane shell reads
+   and deletes in the same command. If the launch fails, the runner posts
+   `reject` with the reason, which the task page shows.
 4. A background tailer batches new log bytes every ~2s and posts them to
    `/api/tasks/{id}/logs` with a per-task monotonic `seq` (the server dedups on
    `(task, seq)`).
