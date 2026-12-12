@@ -65,3 +65,20 @@ func TestRecordedOnlyAcceptsASessionNamedInTheLog(t *testing.T) {
 		t.Error("a malformed id must never count as recorded")
 	}
 }
+
+func TestLastRecordedIsTheNewestSessionRecordedForTheTask(t *testing.T) {
+	path := writeLog(t, "output")
+	if got := LastRecorded(path); got != "" {
+		t.Fatalf("nothing recorded yet, got %q", got)
+	}
+
+	for _, id := range []string{"2a3310d3-a725-4ef3-bbf4-b9ff5616bf3d", "d8cb7e10-83cb-47c6-87ad-f23e5b07650f"} {
+		if err := Record(path, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := LastRecorded(path); got != "d8cb7e10-83cb-47c6-87ad-f23e5b07650f" {
+		t.Fatalf("got %q", got)
+	}
+}

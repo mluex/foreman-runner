@@ -91,6 +91,31 @@ streaming where it left off, keeps watching for a cancellation, and reports the
 exit code when the session ends. Sessions that ended while the runner was down
 are closed out from their recorded exit code on the next start.
 
+#### Recovering from a reboot
+
+A reboot takes the tmux sessions down with it, before the agents can write an
+exit code. On the next start the runner tells that apart from a real failure:
+a task it has state for whose session is gone and that left no exit code is
+reported as **interrupted** (a `finish` with exit code 1 and
+`"interrupted": true`, plus the Claude session id). The web UI lists
+interrupted tasks per runner with "resume all" and a resume button on each
+task. A server from before interrupted tasks ignores the flag and records a
+failure, as it always did. If tmux cannot be asked which sessions are alive
+(anything but "no server running"), nothing is reported interrupted on that
+start; the tasks keep their state for the next one.
+
+To have a trusted machine resume its interrupted tasks by itself after a
+reboot, set in `~/.config/foreman/runner.json`:
+
+```json
+{ "auto_resume_interrupted": true }
+```
+
+When a start finds tasks interrupted, the runner reports them and then asks
+the server to resume its interrupted tasks (`POST /api/runners/<id>/resume-interrupted`, the same action
+as "resume all"); they come back as ordinary resumed claims. It is off by
+default, so a reboot never starts sessions without the operator's say.
+
 Bookkeeping lives in `task-<uuid>.state` next to each task log (default
 `~/.local/state/foreman`) and is removed when the task is reported finished. A
 task whose state file is gone resumes its log numbering above the last sequence
@@ -99,18 +124,25 @@ backfilled.
 
 #### Resuming an ended task
 
-When Claude Code exits it prints `Resume this session with: claude --resume
-<id>`. The runner reads that hint from the end of the task log and reports the
-id with the exit code, which is what makes the web UI offer a resume for the
-task. A resumed task arrives as an ordinary claim carrying that id: the runner
+The runner picks the Claude session id itself: every fresh task starts as
+`claude --session-id <uuid>` with a random v4 UUID, recorded in
+`task-<uuid>.sessions` next to the task log. The runner reports the id to the
+server as soon as the task runs (`POST /api/tasks/<id>/session`; a server
+without that endpoint answers 404, which the runner ignores) and again with the
+exit code. If Claude Code prints `Resume this session with: claude --resume
+<id>` on exit, that id wins, since a resume may move to a new session. So a task
+stays resumable however it ended: a crash, a kill or a reboot included.
+
+A resumed task arrives as an ordinary claim carrying that id: the runner
 verifies the original signed payload, starts `claude --resume <id>` in a new
 `foreman-task-<uuid>` session (same permission mode, model and Remote Control
 name, no prompt), and appends its output to the task's log.
 
-The runner only resumes a session that the task's own local log names, so the
-server cannot point a task at some other conversation on the machine. That also
-means a task can only be resumed on the runner it ran on, from the directory it
-ran in, and only while its log in `~/.local/state/foreman` still exists.
+The runner only resumes a session it recorded for that task, or that the task's
+own log names, so the server cannot point a task at some other conversation on
+the machine. That also means a task can only be resumed on the runner it ran
+on, from the directory it ran in, and only while its files in
+`~/.local/state/foreman` still exist.
 
 ### `install`
 
@@ -155,6 +187,58 @@ A standalone launcher for the tmux/agent mechanism, useful for testing a machine
 before enrolling it. It takes a directory and a prompt and starts an interactive
 Claude Code session with log capture. Run `foreman-runner spawn -h` for flags.
 
+### `templates`
+
+Pulls your task templates into a directory of Markdown files and pushes edits
+back, through the server's REST API (`/api/v1`) with a personal API token. It
+does not need an enrolled runner. Under end-to-end encryption, titles and
+prompts are opened and sealed here with your own X25519 key, so the server
+never sees template plaintext and an agent can edit plain files.
+
+```sh
+foreman-runner templates pull ./templates          # one file per template
+# edit, add or remove files ...
+foreman-runner templates push ./templates          # dry run: prints the plan
+foreman-runner templates push ./templates --apply  # makes the changes
+```
+
+One file per template: the fields as YAML front matter, the prompt as the body.
+
+```markdown
+---
+id: "0193d6c2-..."
+name: "Review PR"
+title: "Review: the PR"
+agent: "claude-code"
+model: "opus"
+mode: "plan"
+default_runner_id: "0193..."
+---
+Review the open PR and be strict.
+```
+
+- `pull` names new files after the template name (`review-pr.md`) and keeps
+  the file name of a template it already has a file for (matched by `id`).
+- `push` matches files to templates by `id`: a file without an id is created
+  (and gets its new id written back), a changed one is updated. A template
+  with no file is only deleted with `--delete`. **Push is a dry run unless
+  you pass `--apply`**, so nothing changes by surprise; an agent should show
+  the plan before applying it.
+- Only `name` is required in the front matter. Unknown keys are an error.
+
+| Flag           | Default | Notes |
+| -------------- | ------- | ----- |
+| `--server`     | `$FOREMAN_SERVER`, else `server_url` from the runner config | foreman base URL |
+| `--token-file` | `$FOREMAN_TOKEN`, `$FOREMAN_TOKEN_FILE`, else `~/.config/foreman/api-token` | personal API token (account -> api tokens) |
+| `--key-file`   | `$FOREMAN_KEY`, `$FOREMAN_KEY_FILE`, else `~/.config/foreman/user-key.json` | your X25519 key (account -> export encryption key); only needed for sealed templates |
+| `--apply`      | `false` | push only: make the changes instead of printing them |
+| `--delete`     | `false` | push only: delete templates that have no file |
+| `--insecure`   | `false` | skip TLS verification (self-signed dev only) |
+
+The token and the key are never printed. Keep both files at mode `0600`, and
+do not hand the key to an agent's prompt or transcript: let the agent run the
+CLI, not read the key.
+
 ## How a task runs
 
 1. `run` polls `GET /api/runners/{id}/next-task` (bearer auth) and claims
@@ -164,7 +248,13 @@ Claude Code session with log capture. Run `foreman-runner spawn -h` for flags.
    the exact stored payload bytes. On failure it posts `reject` and keeps
    polling.
 3. It starts a detached `tmux` session `foreman-task-<uuid>`, arms
-   `pipe-pane` log capture, then launches the agent.
+   `pipe-pane` log capture, then launches the agent. The prompt is not typed
+   into the pane (tmux refuses input over ~16 KB): it is staged in a 0600
+   `task-<uuid>.prompt` file next to the task log, which the pane shell reads
+   and deletes in the same command. A prompt is passed to the agent as one
+   argument, so Linux caps it at 128 KiB; a longer one is rejected with that
+   reason. If the launch fails, the runner posts
+   `reject` with the reason, which the task page shows.
 4. A background tailer batches new log bytes every ~2s and posts them to
    `/api/tasks/{id}/logs` with a per-task monotonic `seq` (the server dedups on
    `(task, seq)`).

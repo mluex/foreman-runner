@@ -18,6 +18,14 @@ jobs:
         with:
           go-version: '1.22'
 
+      # the session launch tests drive a private tmux server and run the pane
+      # in each of these shells; they skip whatever is missing
+      - name: tmux and shells
+        run: |
+          if ! command -v tmux >/dev/null || ! command -v zsh >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq tmux zsh
+          fi
+
       - name: gofmt
         run: |
           unformatted=$(gofmt -l .)
