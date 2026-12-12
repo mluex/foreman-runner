@@ -48,17 +48,11 @@ func (b *Backoff) Ready() bool {
 	return !b.now().Before(b.until)
 }
 
-// Failures is the number of throttled requests since the last success.
-func (b *Backoff) Failures() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.failures
-}
-
 // Fail records a throttled request and opens the next backoff window, which it
-// returns. The window doubles with every consecutive failure up to max, with
-// jitter drawn from its upper half so several loops do not retry in lockstep.
+// returns. The window starts at base and doubles with every consecutive
+// failure up to max; jitter lengthens it by up to half (never past max) so
+// several loops do not retry in lockstep, and never shortens it below the
+// loop's normal pace.
 // A longer retryAfter from the server wins.
 func (b *Backoff) Fail(retryAfter time.Duration) time.Duration {
 	b.mu.Lock()
@@ -71,7 +65,10 @@ func (b *Backoff) Fail(retryAfter time.Duration) time.Duration {
 			delay = d
 		}
 	}
-	delay = delay/2 + time.Duration(b.rand()*float64(delay/2))
+	delay += time.Duration(b.rand() * float64(delay/2))
+	if delay > b.max {
+		delay = b.max
+	}
 
 	if retryAfter > maxRetryAfter {
 		retryAfter = maxRetryAfter

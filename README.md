@@ -176,8 +176,9 @@ and neither the poll loop nor the heartbeat waits on any of them.
 
 While tasks run, one shared poll asks `POST /api/runners/{id}/task-states`
 every `--cancel-poll-interval` for the status and cancel flag of all of them at
-once, and shuts down the session of any task cancelled from the web UI. Against
-a server without that endpoint (404) it falls back to one
+once (past 100 tasks it asks for all of the runner's tasks in flight instead of
+listing them), and shuts down the session of any task cancelled from the web UI. Against
+a server without that endpoint (404/405) it falls back to one
 `GET /api/tasks/{id}/status` per running task.
 
 When the server throttles (429) or fails (5xx), the heartbeat, the task poll

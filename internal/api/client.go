@@ -353,6 +353,10 @@ type TaskState struct {
 	CancelRequested bool   `json:"cancel_requested"`
 }
 
+// MaxTaskStateIDs is the most task ids the server takes in one TaskStates
+// request; an empty list asks for all of the runner's tasks in flight instead.
+const MaxTaskStateIDs = 100
+
 // ErrBatchUnsupported is returned by TaskStates when the server predates the
 // batched endpoint; the caller falls back to one TaskStatus call per task.
 var ErrBatchUnsupported = errors.New("server has no batched task-states endpoint")
@@ -484,9 +488,15 @@ type StatusError struct {
 
 func (e *StatusError) Error() string {
 	if e.Detail == "" {
-		return fmt.Sprintf("%s (%s)", e.Op, e.Status)
+		return e.StatusLine()
 	}
-	return fmt.Sprintf("%s (%s): %s", e.Op, e.Status, e.Detail)
+	return fmt.Sprintf("%s: %s", e.StatusLine(), e.Detail)
+}
+
+// StatusLine is the error without the server's body, e.g. for log lines that
+// repeat while the server throttles.
+func (e *StatusError) StatusLine() string {
+	return fmt.Sprintf("%s (%s)", e.Op, e.Status)
 }
 
 // Throttled reports whether the server asked the runner to slow down (429) or

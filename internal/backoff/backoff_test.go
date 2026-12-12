@@ -13,7 +13,7 @@ func fixed(b *Backoff, now *time.Time, jitter float64) {
 func TestFailDoublesUpToMax(t *testing.T) {
 	now := time.Unix(1000, 0)
 	b := New(2*time.Second, 30*time.Second)
-	fixed(b, &now, 1) // top of the jitter range: the full window
+	fixed(b, &now, 0) // no jitter: the bare window
 
 	want := []time.Duration{2, 4, 8, 16, 30, 30}
 	for i, w := range want {
@@ -23,13 +23,16 @@ func TestFailDoublesUpToMax(t *testing.T) {
 	}
 }
 
-func TestJitterStaysInUpperHalf(t *testing.T) {
+func TestJitterLengthensTheWindowByAtMostHalfAndNeverPastMax(t *testing.T) {
 	now := time.Unix(1000, 0)
-	b := New(8*time.Second, time.Minute)
-	fixed(b, &now, 0)
+	b := New(8*time.Second, 20*time.Second)
+	fixed(b, &now, 1)
 
-	if got := b.Fail(0); got != 4*time.Second {
-		t.Fatalf("delay %s, want 4s (half of the 8s window)", got)
+	if got := b.Fail(0); got != 12*time.Second {
+		t.Fatalf("delay %s, want 12s (the 8s window plus half)", got)
+	}
+	if got := b.Fail(0); got != 20*time.Second {
+		t.Fatalf("delay %s, want the 20s max", got)
 	}
 }
 
@@ -49,7 +52,7 @@ func TestRetryAfterWins(t *testing.T) {
 func TestReadyAndSucceed(t *testing.T) {
 	now := time.Unix(1000, 0)
 	b := New(4*time.Second, time.Minute)
-	fixed(b, &now, 1)
+	fixed(b, &now, 0)
 
 	if !b.Ready() {
 		t.Fatal("a fresh backoff must be ready")
@@ -65,9 +68,6 @@ func TestReadyAndSucceed(t *testing.T) {
 	}
 	if got := b.Succeed(); got != 2 {
 		t.Fatalf("Succeed reported %d failures, want 2", got)
-	}
-	if b.Failures() != 0 {
-		t.Fatal("failures not reset")
 	}
 	if got := b.Fail(0); got != 4*time.Second {
 		t.Fatalf("delay after reset %s, want the base 4s", got)

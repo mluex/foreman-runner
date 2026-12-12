@@ -48,8 +48,10 @@ func (t *throttle) observe(err error) bool {
 	if !throttled {
 		return false
 	}
+	var se *api.StatusError
+	errors.As(err, &se) // Throttled only reports a *StatusError
 	delay := t.b.Fail(retryAfter)
-	fmt.Fprintf(t.log, "%s: server is throttling or failing (%v); backing off %s\n", t.name, err, delay.Round(100*time.Millisecond))
+	fmt.Fprintf(t.log, "%s: server is throttling or failing (%s); backing off %s\n", t.name, se.StatusLine(), delay.Round(100*time.Millisecond))
 
 	return true
 }
@@ -126,7 +128,11 @@ func (w *cancelWatcher) poll() {
 	sort.Strings(ids)
 
 	if !perTask {
-		states, err := w.fetchBatch(ids)
+		query := ids
+		if len(ids) > api.MaxTaskStateIDs {
+			query = nil // an empty list asks for every task in flight
+		}
+		states, err := w.fetchBatch(query)
 		if !errors.Is(err, api.ErrBatchUnsupported) {
 			if w.throttle.observe(err) {
 				return

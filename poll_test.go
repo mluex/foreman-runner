@@ -36,6 +36,14 @@ func (f *fakeServer) watcher(out *bytes.Buffer) *cancelWatcher {
 			if f.failWith != nil {
 				return nil, f.failWith
 			}
+			if len(ids) > 100 {
+				return nil, &api.StatusError{Op: "task-states failed", Status: "400 Bad Request", Code: http.StatusBadRequest}
+			}
+			if len(ids) == 0 { // the server answers for every task in flight
+				for id := range f.cancel {
+					ids = append(ids, id)
+				}
+			}
 			states := map[string]api.TaskState{}
 			for _, id := range ids {
 				states[id] = api.TaskState{TaskID: id, Status: "running", CancelRequested: f.cancel[id]}
@@ -205,5 +213,34 @@ func TestCancelWatcherKeepsItsPaceOnOrdinaryErrors(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "backing off") {
 		t.Fatalf("a 403 opened a backoff window:\n%s", out.String())
+	}
+}
+
+func TestCancelWatcherAsksForAllTasksWhenThereAreTooManyToList(t *testing.T) {
+	srv := &fakeServer{batch: true, cancel: map[string]bool{"t042": true}}
+	var out bytes.Buffer
+	w := srv.watcher(&out)
+	for i := 0; i < 101; i++ {
+		w.watch(fmt.Sprintf("t%03d", i), "s")
+	}
+
+	w.poll()
+
+	if srv.batchCalls != 1 {
+		t.Fatalf("sent %d batched requests, want 1", srv.batchCalls)
+	}
+	if got := srv.cancelledTasks(t, 1); len(got) != 1 || got[0] != "t042" {
+		t.Fatalf("cancelled %v, want [t042]:\n%s", got, out.String())
+	}
+}
+
+func TestThrottleLogsTheStatusLineOnly(t *testing.T) {
+	var out bytes.Buffer
+	th := newThrottle("next-task", time.Second, time.Minute, &out)
+
+	th.observe(&api.StatusError{Op: "next-task failed", Status: "429 Too Many Requests", Code: http.StatusTooManyRequests, Detail: "rate limit exceeded for account 42"})
+
+	if !strings.Contains(out.String(), "429 Too Many Requests") || strings.Contains(out.String(), "rate limit exceeded") {
+		t.Fatalf("want the status line without the body:\n%s", out.String())
 	}
 }
